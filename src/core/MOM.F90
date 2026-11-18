@@ -1637,18 +1637,9 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
   call enable_averages(dt, Time_local, CS%diag)
 
   ! These diagnostics are available after every time dynamics step.
-  if (IDs%id_u > 0) then
-    !$omp target update from(u)
-    call post_data(IDs%id_u, u, CS%diag)
-  endif
-  if (IDs%id_v > 0) then
-    !$omp target update from(v)
-    call post_data(IDs%id_v, v, CS%diag)
-  endif
-  if (IDs%id_h > 0) then
-    !$omp target update from(h)
-    call post_data(IDs%id_h, h, CS%diag)
-  endif
+  if (IDs%id_u > 0) call post_data(IDs%id_u, u, CS%diag, on_device=.true.)
+  if (IDs%id_v > 0) call post_data(IDs%id_v, v, CS%diag, on_device=.true.)
+  if (IDs%id_h > 0) call post_data(IDs%id_h, h, CS%diag, on_device=.true.)
 
   if (CS%use_stochastic_EOS) call post_stoch_EOS_diags(CS%stoch_eos_CS, CS%tv, CS%diag)
 
