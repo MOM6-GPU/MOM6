@@ -1257,7 +1257,11 @@ subroutine regridding_main( remapCS, CS, G, GV, US, h, tv, h_new, dzInterface, &
   character(len=128) :: mesg    ! A string for error messages
   integer :: i, j, k
 
-  if (present(PCM_cell)) PCM_cell(:,:,:) = .false.
+  if (present(PCM_cell)) then
+    do concurrent (k=1:GV%ke, j=G%jsd:G%jed, i=G%isd:G%ied)
+      PCM_cell(i,j,k) = .false.
+    enddo
+  endif
 
   Z_to_H = US%Z_to_m * GV%m_to_H  ! Often this is equivalent to GV%Z_to_H.
 
@@ -1272,6 +1276,7 @@ subroutine regridding_main( remapCS, CS, G, GV, US, h, tv, h_new, dzInterface, &
 
   ! Arrays that are already on the device are used there, while the others are copied.
   !$omp target enter data map(to: h) map(alloc: nom_depth_H, tot_h, tot_dz)
+  ! The specific volumes are current on the host.
   !$omp target enter data map(to: tv, tv%SpV_avg) if (allocated(tv%SpV_avg))
   !$omp target update to(tv%SpV_avg) if (allocated(tv%SpV_avg))
 
@@ -1394,7 +1399,7 @@ subroutine regridding_main_block(CS, G, GV, h, nom_depth_H, h_new, dzInterface, 
   ! Local variables
   logical :: neg_h ! True if any input thickness is negative
   integer :: nii, njj ! The i and j block sizes
-  integer :: i, j, k, nki
+  integer :: i, j, k, nki, nk_new, nz
 
   ! Arrays that are already on the device are used there, while the others are copied.
   !$omp target enter data map(to: h, nom_depth_H, h_new, dzInterface)
@@ -1405,8 +1410,9 @@ subroutine regridding_main_block(CS, G, GV, h, nom_depth_H, h_new, dzInterface, 
   call build_zstar_grid_block(CS, G, GV, h, nom_depth_H, dzInterface, nii, njj, zScale=Z_to_H)
 
   ! This is calc_h_new_by_dz.
-  nki = min(CS%nk, GV%ke)
-  do concurrent (k=1:CS%nk, j=G%jsc-1:G%jec+1, i=G%isc-1:G%iec+1)
+  nk_new = CS%nk ; nz = GV%ke
+  nki = min(nk_new, nz)
+  do concurrent (k=1:nk_new, j=G%jsc-1:G%jec+1, i=G%isc-1:G%iec+1)
     if (G%mask2dT(i,j)>0.) then
       if (k <= nki) then
         h_new(i,j,k) = max( 0., h(i,j,k) + ( dzInterface(i,j,k) - dzInterface(i,j,k+1) ) )
@@ -1424,7 +1430,7 @@ subroutine regridding_main_block(CS, G, GV, h, nom_depth_H, h_new, dzInterface, 
 
   neg_h = .false.
   do concurrent (j=G%jsc:G%jec, i=G%isc:G%iec, G%mask2dT(i,j) > 0.) DO_LOCALITY(local(k) reduce(.or.:neg_h))
-    do k=1,GV%ke
+    do k=1,nz
       neg_h = neg_h .or. (h(i,j,k) < 0.0)
     enddo
   enddo
