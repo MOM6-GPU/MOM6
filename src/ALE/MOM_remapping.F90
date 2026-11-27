@@ -85,7 +85,7 @@ type, public :: remapping_CS ; private
 end type
 
 ! The following routines are visible to the outside world
-public remapping_core_h, remapping_core_w, remapping_core_h_columns
+public remapping_core_h, remapping_core_w
 public initialize_remapping, end_remapping, remapping_set_param, extract_member_remapping_CS
 public remapping_unit_tests, build_reconstructions_1d, average_value_ppoly
 public interpolate_column, reintegrate_column, dzFromH1H2
@@ -363,119 +363,6 @@ subroutine remapping_core_h(CS, n0, h0, u0, n1, h1, u1, net_err, PCM_cell)
 
 end subroutine remapping_core_h
 
-!> Remaps a block of columns of values u0 on grids h0 to grids h1, as remapping_core_h does for each
-!! column.  PCM and PLM reconstructions with the OM4 sub-cell algorithm are done on the whole block,
-!! while any other options are done one column at a time on the host by remapping_core_h.  The block
-!! arrays have the column index last, so that neighboring columns are adjacent in memory.
-!! h0, u0, h1 and u1 must be mapped on the device; h0, u0 and h1 must be current there on entry,
-!! and u1 is current there on return.
-subroutine remapping_core_h_columns(CS, n0, n1, nib, njb, iie, jje, active, h0, u0, h1, u1, PCM_cell)
-  type(remapping_CS),  intent(in)  :: CS  !< Remapping control structure
-  integer,             intent(in)  :: n0  !< Number of cells on source grid
-  integer,             intent(in)  :: n1  !< Number of cells on target grid
-  integer,             intent(in)  :: nib !< The i-size of the block arrays
-  integer,             intent(in)  :: njb !< The j-size of the block arrays
-  integer,             intent(in)  :: iie !< The number of valid columns in the i-direction
-  integer,             intent(in)  :: jje !< The number of valid columns in the j-direction
-  logical, dimension(nib,njb), intent(in)    :: active !< True for the columns to remap; u1 is not
-                                                    !! set in the others
-  real, dimension(nib,njb,n0), intent(in)    :: h0 !< Cell widths on source grid [H]
-  real, dimension(nib,njb,n0), intent(in)    :: u0 !< Cell averages on source grid [A]
-  real, dimension(nib,njb,n1), intent(in)    :: h1 !< Cell widths on target grid [H]
-  real, dimension(nib,njb,n1), intent(inout) :: u1 !< Cell averages on target grid [A]
-  logical, dimension(nib,njb,n0), optional, intent(in) :: PCM_cell !< If present, use PCM remapping for
-                                         !! cells in the source grid where this is true.
-  ! Local variables
-  real, allocatable :: ppoly_E(:,:,:,:)     ! Edge values of the polynomials [A]
-  real, allocatable :: ppoly_coefs(:,:,:,:) ! Coefficients of the polynomial reconstructions [A]
-  real, allocatable :: slp(:,:,:)   ! Work array for the PLM slopes [A]
-  real, allocatable :: mslp(:,:,:)  ! Work array for the monotonized PLM slopes [A]
-  real, allocatable :: h_sub(:,:,:)  ! Overlapping sub-cell thicknesses [H]
-  real, allocatable :: h0_eff(:,:,:) ! Effective thickness of source cells [H]
-  real, allocatable :: u_sub(:,:,:)  ! Sub-cell averages [A]
-  real, allocatable :: uh_sub(:,:,:) ! Sub-cell integrals [A H]
-  integer, allocatable :: isrc_start(:,:,:) ! Index of first sub-cell within each source cell
-  integer, allocatable :: isrc_end(:,:,:)   ! Index of last sub-cell within each source cell
-  integer, allocatable :: isrc_max(:,:,:)   ! Index of thickest sub-cell within each source cell
-  integer, allocatable :: itgt_start(:,:,:) ! Index of first sub-cell within each target cell
-  integer, allocatable :: itgt_end(:,:,:)   ! Index of last sub-cell within each target cell
-  integer, allocatable :: isub_src(:,:,:)   ! Index of source cell for each sub-cell
-  real, allocatable :: h0_col(:)  ! A column of source grid cell widths, for the host path [H]
-  real, allocatable :: u0_col(:)  ! A column of source grid cell averages, for the host path [A]
-  real, allocatable :: h1_col(:)  ! A column of target grid cell widths, for the host path [H]
-  real, allocatable :: u1_col(:)  ! A column of target grid cell averages, for the host path [A]
-  logical, allocatable :: PCM_col(:) ! A column of PCM_cell, for the host path
-  logical :: on_block  ! If true, this remapping is done on the whole block
-  logical :: bad       ! True if the grid intersection failed
-  integer :: local_remapping_scheme ! The reconstruction scheme used, as in build_reconstructions_1d
-  integer :: ii, jj, k ! The indices of a column within the block, and of a cell
-
-  local_remapping_scheme = reconstruction_scheme(CS%remapping_scheme, n0)
-  on_block = ((local_remapping_scheme == REMAPPING_PCM) .or. (local_remapping_scheme == REMAPPING_PLM)) .and. &
-             (CS%remapping_scheme /= REMAPPING_VIA_CLASS) .and. CS%om4_remap_via_sub_cells .and. &
-             (.not.CS%check_reconstruction) .and. (.not.CS%check_remapping) .and. (.not.present(PCM_cell)) .and. &
-             (.not.CS%boundary_extrapolation)
-
-  if (on_block) then
-    allocate(ppoly_E(nib,njb,n0,2), ppoly_coefs(nib,njb,n0,2), slp(nib,njb,n0), mslp(nib,njb,n0))
-    allocate(h_sub(nib,njb,n0+n1+1), h0_eff(nib,njb,n0), u_sub(nib,njb,n0+n1+1), uh_sub(nib,njb,n0+n1+1))
-    allocate(isrc_start(nib,njb,n0), isrc_end(nib,njb,n0), isrc_max(nib,njb,n0))
-    allocate(itgt_start(nib,njb,n1), itgt_end(nib,njb,n1), isub_src(nib,njb,n0+n1+1))
-    !$omp target enter data map(alloc: ppoly_E, ppoly_coefs, slp, mslp, h_sub, h0_eff, u_sub, uh_sub)
-    !$omp target enter data map(alloc: isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src)
-
-    call intersect_src_tgt_grids_block(nib, njb, iie, jje, active, n0, h0, n1, h1, h_sub, h0_eff, &
-                                       isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src, bad)
-    if (bad) call MOM_error(FATAL, "remapping_core_h_columns: intersect_src_tgt_grids: THIS SHOULD NEVER HAPPEN!")
-    call remapping_core_h_block(CS, nib, njb, iie, jje, active, n0, h0, u0, n1, h1, u1, h_sub, h0_eff, &
-                                isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src, &
-                                ppoly_E, ppoly_coefs, slp, mslp, u_sub, uh_sub)
-
-    !$omp target exit data map(delete: isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src)
-    !$omp target exit data map(delete: ppoly_E, ppoly_coefs, slp, mslp, h_sub, h0_eff, u_sub, uh_sub)
-    deallocate(ppoly_E, ppoly_coefs, slp, mslp, h_sub, h0_eff, u_sub, uh_sub)
-    deallocate(isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src)
-  else
-#ifdef __NVCOMPILER_OPENMP_GPU
-    call MOM_error(FATAL, "remapping_core_h_columns: GPU builds only support PCM or PLM remapping with "//&
-                   "REMAPPING_USE_OM4_SUBCELLS, without PCM cells or the FATAL_CHECK_ options.")
-#endif
-    allocate(h0_col(n0), u0_col(n0), h1_col(n1), u1_col(n1), PCM_col(n0))
-    !$omp target update from(h0, u0, h1, active)
-    do jj=1,jje ; do ii=1,iie ; if (active(ii,jj)) then
-      do k=1,n0 ; h0_col(k) = h0(ii,jj,k) ; u0_col(k) = u0(ii,jj,k) ; enddo
-      do k=1,n1 ; h1_col(k) = h1(ii,jj,k) ; enddo
-      if (present(PCM_cell)) then
-        do k=1,n0 ; PCM_col(k) = PCM_cell(ii,jj,k) ; enddo
-        call remapping_core_h(CS, n0, h0_col, u0_col, n1, h1_col, u1_col, PCM_cell=PCM_col)
-      else
-        call remapping_core_h(CS, n0, h0_col, u0_col, n1, h1_col, u1_col)
-      endif
-      do k=1,n1 ; u1(ii,jj,k) = u1_col(k) ; enddo
-    endif ; enddo ; enddo
-    !$omp target update to(u1)
-    deallocate(h0_col, u0_col, h1_col, u1_col, PCM_col)
-  endif
-
-end subroutine remapping_core_h_columns
-
-!> Returns the reconstruction scheme that is used for a column with n0 cells, which may be of
-!! lower order than the requested scheme when there are too few cells for it.
-pure integer function reconstruction_scheme(remapping_scheme, n0)
-  integer, intent(in) :: remapping_scheme !< The requested remapping scheme
-  integer, intent(in) :: n0 !< Number of cells on the source grid
-
-  reconstruction_scheme = remapping_scheme
-  if (n0<=1) then
-    reconstruction_scheme = REMAPPING_PCM
-  elseif (n0<=3) then
-    reconstruction_scheme = min( reconstruction_scheme, REMAPPING_PLM )
-  elseif (n0<=4 .and. reconstruction_scheme /= REMAPPING_PPM_CW ) then
-    reconstruction_scheme = min( reconstruction_scheme, REMAPPING_PPM_H4 )
-  endif
-
-end function reconstruction_scheme
-
 !> Remaps a block of columns of values u0 on grids h0 to grids h1, as in remapping_core_h with the OM4-era
 !! reconstructions and sub-cells, using the intersection of the grids from intersect_src_tgt_grids_block.
 !! The cells and sub-cells are in the last array index.
@@ -641,7 +528,14 @@ subroutine build_reconstructions_1d( CS, n0, h0, u0, ppoly_r_coefs, &
   ppoly_r_coefs(:,:) = 0.0
   iMethod = -999
 
-  local_remapping_scheme = reconstruction_scheme(CS%remapping_scheme, n0)
+  local_remapping_scheme = CS%remapping_scheme
+  if (n0<=1) then
+    local_remapping_scheme = REMAPPING_PCM
+  elseif (n0<=3) then
+    local_remapping_scheme = min( local_remapping_scheme, REMAPPING_PLM )
+  elseif (n0<=4 .and. local_remapping_scheme /= REMAPPING_PPM_CW ) then
+    local_remapping_scheme = min( local_remapping_scheme, REMAPPING_PPM_H4 )
+  endif
   select case ( local_remapping_scheme )
     case ( REMAPPING_PCM )
       call PCM_reconstruction( n0, u0, ppoly_r_E, ppoly_r_coefs)

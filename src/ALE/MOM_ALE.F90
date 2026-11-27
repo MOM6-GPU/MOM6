@@ -1,6 +1,7 @@
 ! This file is part of MOM6, the Modular Ocean Model version 6.
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
+#include "do_concurrent_compat.h"
 
 !> This module contains the main regridding routines.
 !!
@@ -39,12 +40,13 @@ use MOM_regridding,       only : getCoordinateInterfaces
 use MOM_regridding,       only : getCoordinateUnits, getCoordinateShortName
 use MOM_regridding,       only : getStaticThickness, regridding_block_supported
 use MOM_remapping,        only : initialize_remapping, end_remapping, remapping_block_supported
-use MOM_remapping,        only : remapping_core_h, remapping_core_w, remapping_core_h_columns
+use MOM_remapping,        only : remapping_core_h, remapping_core_w
+use MOM_remapping,        only : remapping_core_h_block, intersect_src_tgt_grids_block
 use MOM_remapping,        only : remappingSchemesDoc, remappingDefaultScheme
 use MOM_remapping,        only : interpolate_column, reintegrate_column
 use MOM_remapping,        only : remapping_CS, dzFromH1H2, remapping_set_param
 use MOM_string_functions, only : uppercase, extractWord, extract_integer
-use MOM_tracer_registry,  only : tracer_registry_type, tracer_type, MOM_tracer_chkinv
+use MOM_tracer_registry,  only : tracer_registry_type, MOM_tracer_chkinv
 use MOM_unit_scaling,     only : unit_scale_type
 use MOM_variables,        only : ocean_grid_type, thermo_var_ptrs
 use MOM_verticalGrid,     only : get_thickness_units, verticalGrid_type
@@ -59,7 +61,6 @@ use Recon1d_PLM_WLS,      only : PLM_WLS
 
 implicit none ; private
 #include <MOM_memory.h>
-#include "do_concurrent_compat.h"
 
 
 !> ALE control structure
@@ -166,17 +167,6 @@ public ALE_set_extrap_boundaries
 ! consistency testing. These are noted in comments with units like Z, H, L, and T, along with
 ! their mks counterparts with notation like "a velocity [Z T-1 ~> m s-1]".  If the units
 ! vary with the Boussinesq approximation, the Boussinesq variant is given first.
-
-!> The fixed declared extent of the column copies in remapped_vel_corrections in GPU builds, where
-!! automatic arrays with a runtime size would be allocated on the device heap.  ALE_init checks
-!! GV%ke against it on GPU builds.
-integer, parameter :: fixed_col_extent = 128
-
-#ifdef __NVCOMPILER_OPENMP_GPU
-#define WSZK_(n)  fixed_col_extent
-#else
-#define WSZK_(n)  n
-#endif
 
 contains
 
@@ -393,8 +383,6 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
   call get_param(param_file, mdl, "OFFLINE_TRACER_MODE", offline, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "ICE_SHELF", ice_shelf, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "OBC_NUMBER_OF_SEGMENTS", nOBC_segments, default=0, do_not_log=.true.)
-  if (GV%ke > fixed_col_extent) call MOM_error(FATAL, "ALE_init: GPU builds of the ALE require "//&
-      "GV%ke <= fixed_col_extent; increase fixed_col_extent in MOM_ALE.F90 and MOM_regridding.F90.")
   if (.not.(GV%Boussinesq .or. GV%semi_Boussinesq)) call MOM_error(FATAL, &
       "ALE_init: GPU builds do not support ALE in non-Boussinesq mode.")
   if (nOBC_segments > 0) call MOM_error(FATAL, &
@@ -413,8 +401,8 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
   if (CS%show_call_tree) call callTree_leave("ALE_init()")
 end subroutine ALE_init
 
-!> Stops with a fatal error in GPU builds if the regridding or remapping settings need code that
-!! only runs on the host.
+!> Stops with a fatal error in GPU builds if the regridding settings need code that only runs on
+!! the host.
 subroutine ALE_check_GPU_support(CS)
   type(ALE_CS), intent(in) :: CS !< Module control structure
 #ifdef __NVCOMPILER_OPENMP_GPU
@@ -422,10 +410,6 @@ subroutine ALE_check_GPU_support(CS)
 
   if (.not.regridding_block_supported(CS%regridCS, reason)) call MOM_error(FATAL, &
     "MOM_ALE, ALE_check_GPU_support: GPU builds cannot regrid with these settings: "//trim(reason))
-  if (.not.remapping_block_supported(CS%remapCS, reason)) call MOM_error(FATAL, &
-    "MOM_ALE, ALE_check_GPU_support: GPU builds cannot remap tracers with these settings: "//trim(reason))
-  if (.not.remapping_block_supported(CS%vel_remapCS, reason)) call MOM_error(FATAL, &
-    "MOM_ALE, ALE_check_GPU_support: GPU builds cannot remap velocities with these settings: "//trim(reason))
 #endif
 end subroutine ALE_check_GPU_support
 
@@ -885,17 +869,13 @@ subroutine ALE_remap_tracers(CS, G, GV, h_old, h_new, Reg, debug, dt, PCM_cell)
                                    optional, intent(in)    :: PCM_cell !< Use PCM remapping in cells where true
 
   ! Local variables
-  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)) :: work_conc ! The rate of change of concentrations [Conc T-1 ~> Conc s-1]
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)) :: work_cont ! The rate of change of cell-integrated tracer
                                                        ! content [Conc H T-1 ~> Conc m s-1 or Conc kg m-2 s-1] or
                                                        ! cell thickness [H T-1 ~> m s-1 or kg m-2 s-1]
-  real, dimension(SZI_(G),SZJ_(G))          :: work_2d ! The rate of change of column-integrated tracer
-                                                       ! content [Conc H T-1 ~> Conc m s-1 or Conc kg m-2 s-1]
   real :: Idt           ! The inverse of the timestep [T-1 ~> s-1]
-  logical :: use_PCM    ! If true, PCM remapping is used in some cells
-  logical :: do_conc, do_cont ! If true, find the tendencies of concentration and content
   logical :: show_call_tree
-  integer :: i, j, k, m, nz, ntr
+  integer :: nii, njj   ! The i and j block sizes
+  integer :: i, j, k, nz, ntr
 
   show_call_tree = .false.
   if (present(debug)) show_call_tree = debug
@@ -906,62 +886,16 @@ subroutine ALE_remap_tracers(CS, G, GV, h_old, h_new, Reg, debug, dt, PCM_cell)
 
   ntr = 0 ; if (associated(Reg)) ntr = Reg%ntr
 
-  !$omp target enter data map(alloc: work_conc, work_cont, work_2d)
-
-  Idt = 0.0
   if (present(dt)) then
     Idt = 1.0/dt
-    do concurrent (k=1:nz, j=G%jsd:G%jed, i=G%isd:G%ied)
-      work_conc(i,j,k) = 0.0
-      work_cont(i,j,k) = 0.0
-    enddo
   endif
-
-  ! PCM_cell is only set to true by some coordinates.
-  use_PCM = .false.
-  if (present(PCM_cell)) use_PCM = any(PCM_cell(G%isc:G%iec,G%jsc:G%jec,:))
 
   ! Remap all registered tracers, including temperature and salinity.
   if (ntr>0) then
     if (show_call_tree) call callTree_waypoint("remapping tracers (ALE_remap_tracers)")
-    do m=1,ntr ! For each tracer
-      do_conc = .false. ; do_cont = .false.
-      if (present(dt)) then
-        do_conc = (Reg%Tr(m)%id_remap_conc > 0)
-        do_cont = (Reg%Tr(m)%id_remap_cont > 0 .or. Reg%Tr(m)%id_remap_cont_2d > 0)
-      endif
-      if (use_PCM) then
-        call remap_tracer_field(CS, G, GV, h_old, h_new, Reg%Tr(m)%t, Reg%Tr(m)%conc_underflow, &
-                                do_conc, do_cont, Idt, work_conc, work_cont, PCM_cell)
-      else
-        call remap_tracer_field(CS, G, GV, h_old, h_new, Reg%Tr(m)%t, Reg%Tr(m)%conc_underflow, &
-                                do_conc, do_cont, Idt, work_conc, work_cont)
-      endif
-
-      ! tendency diagnostics.
-      if (present(dt)) then
-        if (Reg%Tr(m)%id_remap_conc > 0) then
-          !$omp target update from(work_conc)
-          call post_data(Reg%Tr(m)%id_remap_conc, work_conc, CS%diag)
-        endif
-        if (Reg%Tr(m)%id_remap_cont > 0) then
-          !$omp target update from(work_cont)
-          call post_data(Reg%Tr(m)%id_remap_cont, work_cont, CS%diag)
-        endif
-
-        if (Reg%Tr(m)%id_remap_cont_2d > 0) then
-          do concurrent (j=G%jsc:G%jec, i=G%isc:G%iec) DO_LOCALITY(local(k))
-            work_2d(i,j) = 0.0
-            do k = 1,nz
-              work_2d(i,j) = work_2d(i,j) + work_cont(i,j,k)
-            enddo
-          enddo
-          !$omp target update from(work_2d)
-          call post_data(Reg%Tr(m)%id_remap_cont_2d, work_2d, CS%diag)
-        endif
-      endif
-    enddo ! m=1,ntr
-
+    nii = CS%niblock ; if (nii == 0) nii = G%iec - G%isc + 1
+    njj = CS%njblock ; if (njj == 0) njj = G%jec - G%jsc + 1
+    call ALE_remap_tracers_block(CS, G, GV, h_old, h_new, Reg, nii, njj, dt, PCM_cell)
   endif  ! endif for ntr > 0
 
 
@@ -970,139 +904,235 @@ subroutine ALE_remap_tracers(CS, G, GV, h_old, h_new, Reg, debug, dt, PCM_cell)
     call post_data(CS%id_vert_remap_h, h_old, CS%diag)
   endif
   if ((CS%id_vert_remap_h_tendency > 0) .and. present(dt)) then
-    do concurrent (k=1:nz, j=G%jsc:G%jec, i=G%isc:G%iec)
+    !$omp target update from(h_old, h_new)
+    work_cont(:,:,:) = 0.0
+    do k = 1, nz ; do j = G%jsc,G%jec ; do i = G%isc,G%iec
       work_cont(i,j,k) = (h_new(i,j,k) - h_old(i,j,k))*Idt
-    enddo
-    !$omp target update from(work_cont)
+    enddo ; enddo ; enddo
     call post_data(CS%id_vert_remap_h_tendency, work_cont, CS%diag)
   endif
-
-  !$omp target exit data map(delete: work_conc, work_cont, work_2d)
 
   if (show_call_tree) call callTree_leave("ALE_remap_tracers(), MOM_ALE.F90")
 
 end subroutine ALE_remap_tracers
 
-!> Remaps one tracer concentration field between the old and the new grids in blocks of
-!! columns, and finds the tendencies for the remapping diagnostics.  h_old, h_new, work_conc
-!! and work_cont must be on the device, while tr is host-owned and is current on the host on return.
-!! This is the body of the tracer loop in ALE_remap_tracers.  It is a separate routine so that each
-!! tracer's concentrations (Reg%Tr(m)%t, a pointer) arrive as a non-pointer array that the kernels
-!! here can use.
-subroutine remap_tracer_field(CS, G, GV, h_old, h_new, tr, conc_underflow, do_conc, do_cont, Idt, &
-                              work_conc, work_cont, PCM_cell)
-  type(ALE_CS),                              intent(in)    :: CS     !< ALE control structure
-  type(ocean_grid_type),                     intent(in)    :: G      !< Ocean grid structure
-  type(verticalGrid_type),                   intent(in)    :: GV     !< Ocean vertical grid structure
-  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)    :: h_old  !< Thickness of source grid
-                                                                     !! [H ~> m or kg m-2]
-  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)    :: h_new  !< Thickness of destination grid
-                                                                     !! [H ~> m or kg m-2]
-  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(inout) :: tr     !< The tracer concentrations [Conc]
-  real,                                      intent(in)    :: conc_underflow !< Concentrations smaller than
-                                                                     !! this are set to 0 [Conc]
-  logical,                                   intent(in)    :: do_conc !< If true, find work_conc
-  logical,                                   intent(in)    :: do_cont !< If true, find work_cont
-  real,                                      intent(in)    :: Idt    !< The inverse of the timestep [T-1 ~> s-1]
-  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(inout) :: work_conc !< The rate of change of
-                                                                     !! concentrations [Conc T-1 ~> Conc s-1]
-  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(inout) :: work_cont !< The rate of change of
-                                                                     !! cell-integrated tracer content
-                                                                     !! [Conc H T-1 ~> Conc m s-1 or Conc kg m-2 s-1]
+!> Remaps all the registered tracers from h_old to h_new with the block remapping routines, working
+!! on blocks of nii by njj columns.
+subroutine ALE_remap_tracers_block(CS, G, GV, h_old, h_new, Reg, nii, njj, dt, PCM_cell)
+  type(ALE_CS),                              intent(in) :: CS    !< ALE control structure
+  type(ocean_grid_type),                     intent(in) :: G     !< Ocean grid structure
+  type(verticalGrid_type),                   intent(in) :: GV    !< Ocean vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in) :: h_old !< Thickness of source grid
+                                                                 !! [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in) :: h_new !< Thickness of destination grid
+                                                                 !! [H ~> m or kg m-2]
+  type(tracer_registry_type),                pointer    :: Reg   !< Tracer registry structure
+  integer,                                   intent(in) :: nii   !< The i block size
+  integer,                                   intent(in) :: njj   !< The j block size
+  real,                            optional, intent(in) :: dt    !< time step for diagnostics [T ~> s]
   logical, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
-                                   optional, intent(in)    :: PCM_cell !< Use PCM remapping in cells where true
+                                   optional, intent(in) :: PCM_cell !< Use PCM remapping in cells where true
+
   ! Local variables
-  real, allocatable :: h1(:,:,:)        ! Block-sized source grid layer thicknesses [H ~> m or kg m-2]
-  real, allocatable :: h2(:,:,:)        ! Block-sized target grid layer thicknesses [H ~> m or kg m-2]
-  real, allocatable :: tr_src(:,:,:)    ! Block-sized tracer concentrations on the source grid [Conc]
-  real, allocatable :: tr_column(:,:,:) ! Block-sized updated tracer concentrations [Conc]
-  logical, allocatable :: PCM(:,:,:)    ! Block-sized copy of PCM_cell
-  logical, allocatable :: active(:,:)   ! True for the ocean columns of a block
-  integer :: i, j, k, nz
-  integer :: nii, njj   ! The block sizes actually used, with 0 resolved to the full domain.
-  integer :: isb, ieb   ! I-block bounds of the current block.
-  integer :: jsb, jeb   ! J-block bounds of the current block.
-  integer :: iie, jje   ! Valid block-local end bounds for blocked loops.
-  integer :: ii, jj     ! Block-local 1-based i and j indices.
+  real, dimension(nii,njj,SZK_(GV)) :: &
+    h0_b, &       ! Source grid thicknesses in the block [H ~> m or kg m-2]
+    h1_b, &       ! Target grid thicknesses in the block [H ~> m or kg m-2]
+    u0_b, &       ! Tracer concentrations on the source grid in the block [CU ~> Conc]
+    u1_b, &       ! Tracer concentrations on the target grid in the block [CU ~> Conc]
+    h0_eff_b, &   ! Effective thicknesses of the source cells [H ~> m or kg m-2]
+    slp_b, &      ! Work array for the PLM slopes [CU ~> Conc]
+    mslp_b        ! Work array for the monotonized PLM slopes [CU ~> Conc]
+  real, dimension(nii,njj,SZK_(GV),2) :: &
+    ppoly_E_b, &  ! Edge values of the reconstructions [CU ~> Conc]
+    ppoly_coefs_b ! Coefficients of the reconstructions [CU ~> Conc]
+  real, dimension(nii,njj,2*SZK_(GV)+1) :: &
+    h_sub_b, &    ! Sub-cell thicknesses [H ~> m or kg m-2]
+    u_sub_b, &    ! Sub-cell concentrations [CU ~> Conc]
+    uh_sub_b      ! Sub-cell integrals [CU H ~> Conc m or Conc kg m-2]
+  integer, dimension(nii,njj,SZK_(GV)) :: &
+    isrc_start_b, isrc_end_b, isrc_max_b, & ! First, last and thickest sub-cells of each source cell
+    itgt_start_b, itgt_end_b                ! First and last sub-cells of each target cell
+  integer, dimension(nii,njj,2*SZK_(GV)+1) :: isub_src_b ! Source cell of each sub-cell
+  logical, dimension(nii,njj) :: do_ij   ! True for the ocean columns of the block
+  logical, dimension(nii,njj,SZK_(GV)) :: PCM_b ! If true, use PCM remapping in a cell
+  real, allocatable :: &
+    work_conc(:,:,:,:), & ! The rate of change of concentrations [Conc T-1 ~> Conc s-1]
+    work_cont(:,:,:,:)    ! The rate of change of cell-integrated tracer
+                          ! content [Conc H T-1 ~> Conc m s-1 or Conc kg m-2 s-1]
+  real, dimension(SZI_(G),SZJ_(G)) :: work_2d ! The rate of change of column-integrated tracer
+                                              ! content [Conc H T-1 ~> Conc m s-1 or Conc kg m-2 s-1]
+  integer :: iconc(Reg%ntr), icont(Reg%ntr) ! The index of each tracer in work_conc and work_cont, or 0
+  real :: Idt     ! The inverse of the timestep [T-1 ~> s-1]
+  logical :: bad  ! True if the grid intersection failed
+  logical :: host_remap ! If true, remap each column on the host with remapping_core_h
+  integer :: nconc, ncont ! The numbers of tracers with concentration and content tendency diagnostics
+  integer :: iconc_m, icont_m ! The indices of tracer m in work_conc and work_cont, or 0
+  integer :: i, j, k, m, n, nz, ntr, is, ie, js, je
+  integer :: isb, ieb, jsb, jeb, iie, jje, ii, jj
 
-  nz = GV%ke
-  nii = merge(G%iec-G%isc+1, CS%niblock, CS%niblock==0)
-  njj = merge(G%jec-G%jsc+1, CS%njblock, CS%njblock==0)
+  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec ; nz = GV%ke
+  ntr = Reg%ntr
+  ! Settings that the block remapping routines do not support use the column remapping on the host.
+  host_remap = .not.remapping_block_supported(CS%remapCS)
 
-  allocate(h1(nii,njj,nz), h2(nii,njj,nz), tr_src(nii,njj,nz), tr_column(nii,njj,nz), active(nii,njj))
-  if (present(PCM_cell)) allocate(PCM(nii,njj,nz))
-  !$omp target enter data map(alloc: h1, h2, tr_src, tr_column, active)
-  ! The tracer may already be mapped by an outer scope, so it is updated explicitly.
-  !$omp target enter data map(alloc: tr)
-  !$omp target update to(tr)
+  Idt = 0.0 ; if (present(dt)) Idt = 1.0/dt
+  nconc = 0 ; ncont = 0
+  do m=1,ntr
+    iconc(m) = 0 ; icont(m) = 0
+    if (present(dt)) then
+      if (Reg%Tr(m)%id_remap_conc > 0) then
+        nconc = nconc + 1 ; iconc(m) = nconc
+      endif
+      if (Reg%Tr(m)%id_remap_cont > 0 .or. Reg%Tr(m)%id_remap_cont_2d > 0) then
+        ncont = ncont + 1 ; icont(m) = ncont
+      endif
+    endif
+  enddo
+  ! The work arrays always have a slot, so that the tracer kernels can refer to them.
+  allocate(work_conc(SZI_(G),SZJ_(G),SZK_(GV),max(nconc,1)))
+  allocate(work_cont(SZI_(G),SZJ_(G),SZK_(GV),max(ncont,1)))
 
-  do jsb=G%jsc,G%jec,njj ; do isb=G%isc,G%iec,nii
-    ieb = min(isb + nii - 1, G%iec)
-    jeb = min(jsb + njj - 1, G%jec)
+  !$omp target enter data map(alloc: h0_b, h1_b, u0_b, u1_b, h0_eff_b, slp_b, mslp_b, ppoly_E_b, ppoly_coefs_b, &
+  !$omp                              h_sub_b, u_sub_b, uh_sub_b, isrc_start_b, isrc_end_b, isrc_max_b, &
+  !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_ij, PCM_b, work_conc, work_cont)
+  ! The grids and tracers are current on the host.
+  !$omp target enter data map(to: h_old, h_new)
+  !$ if (present(PCM_cell)) then
+    !$omp target enter data map(to: PCM_cell)
+    !$omp target update to(PCM_cell)
+  !$ endif
+  !$omp target enter data map(to: Reg, Reg%Tr(:))
+  !$ do m=1,ntr
+    !$omp target enter data map(to: Reg%Tr(m)%t)
+    !$omp target update to(Reg%Tr(m)%t)
+  !$ enddo
+
+  if (nconc > 0) then ; do concurrent (n=1:nconc, k=1:nz, j=G%jsd:G%jed, i=G%isd:G%ied)
+    work_conc(i,j,k,n) = 0.0
+  enddo ; endif
+  if (ncont > 0) then ; do concurrent (n=1:ncont, k=1:nz, j=G%jsd:G%jed, i=G%isd:G%ied)
+    work_cont(i,j,k,n) = 0.0
+  enddo ; endif
+
+  do jsb=js,je,njj ; do isb=is,ie,nii
+    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
-    ! Build the start and final grids.  Land columns are not remapped.
-    do concurrent (jj=1:jje, ii=1:iie)
-      active(ii,jj) = (G%mask2dT(isb+ii-1,jsb+jj-1) > 0.)
+    ! Build the start and final grids
+    do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      do_ij(ii,jj) = (G%mask2dT(i,j) > 0.)
     enddo
     do concurrent (k=1:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
       i = isb + ii - 1 ; j = jsb + jj - 1
-      if (G%mask2dT(i,j)>0.) then
-        h1(ii,jj,k) = h_old(i,j,k)
-        h2(ii,jj,k) = h_new(i,j,k)
-        tr_src(ii,jj,k) = tr(i,j,k)
-      else
-        h1(ii,jj,k) = 0.0 ; h2(ii,jj,k) = 0.0 ; tr_src(ii,jj,k) = 0.0
-      endif
+      h0_b(ii,jj,k) = h_old(i,j,k)
+      h1_b(ii,jj,k) = h_new(i,j,k)
     enddo
-
     if (present(PCM_cell)) then
-      do k=1,nz ; do jj=1,jje ; do ii=1,iie
-        PCM(ii,jj,k) = PCM_cell(isb+ii-1,jsb+jj-1,k)
-      enddo ; enddo ; enddo
-      call remapping_core_h_columns(CS%remapCS, nz, nz, nii, njj, iie, jje, active, h1, tr_src, h2, tr_column, &
-                                    PCM_cell=PCM)
-    else
-      call remapping_core_h_columns(CS%remapCS, nz, nz, nii, njj, iie, jje, active, h1, tr_src, h2, tr_column)
+      do concurrent (k=1:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+        i = isb + ii - 1 ; j = jsb + jj - 1
+        PCM_b(ii,jj,k) = PCM_cell(i,j,k)
+      enddo
     endif
 
-    do concurrent (jj=1:jje, ii=1:iie, G%mask2dT(isb+ii-1,jsb+jj-1)>0.) DO_LOCALITY(local(i, j, k))
-      i = isb + ii - 1 ; j = jsb + jj - 1
+    if (host_remap) then
+      !$omp target update from(do_ij, h0_b, h1_b)
+      !$omp target update from(PCM_b) if(present(PCM_cell))
+    else
+      call intersect_src_tgt_grids_block(nii, njj, iie, jje, do_ij, nz, h0_b, nz, h1_b, h_sub_b, h0_eff_b, &
+                                         isrc_start_b, isrc_end_b, isrc_max_b, itgt_start_b, itgt_end_b, &
+                                         isub_src_b, bad)
+      if (bad) call MOM_error(FATAL, "MOM_ALE, ALE_remap_tracers: intersect_src_tgt_grids: THIS SHOULD NEVER HAPPEN!")
+    endif
 
-      ! Possibly underflow any very tiny tracer concentrations to 0.  Note that this is not conservative!
-      if (conc_underflow > 0.0) then ; do k=1,nz
-        if (abs(tr_column(ii,jj,k)) < conc_underflow) tr_column(ii,jj,k) = 0.0
-      enddo ; endif
-
-      ! Intermediate steps for tendency of tracer concentration and tracer content.
-      if (do_conc) then
-        do k=1,nz
-          work_conc(i,j,k) = (tr_column(ii,jj,k) - tr(i,j,k)) * Idt
-        enddo
+    do m=1,ntr ! For each tracer
+      do concurrent (k=1:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+        i = isb + ii - 1 ; j = jsb + jj - 1
+        u0_b(ii,jj,k) = Reg%Tr(m)%t(i,j,k)
+      enddo
+      if (host_remap) then
+        !$omp target update from(u0_b)
+        do jj=1,jje ; do ii=1,iie ; if (do_ij(ii,jj)) then
+          if (present(PCM_cell)) then
+            call remapping_core_h(CS%remapCS, nz, h0_b(ii,jj,:), u0_b(ii,jj,:), nz, h1_b(ii,jj,:), u1_b(ii,jj,:), &
+                                  PCM_cell=PCM_b(ii,jj,:))
+          else
+            call remapping_core_h(CS%remapCS, nz, h0_b(ii,jj,:), u0_b(ii,jj,:), nz, h1_b(ii,jj,:), u1_b(ii,jj,:))
+          endif
+        endif ; enddo ; enddo
+        !$omp target update to(u1_b)
+      elseif (present(PCM_cell)) then
+        call remapping_core_h_block(CS%remapCS, nii, njj, iie, jje, do_ij, nz, h0_b, u0_b, nz, h1_b, u1_b, &
+                                    h_sub_b, h0_eff_b, isrc_start_b, isrc_end_b, isrc_max_b, itgt_start_b, &
+                                    itgt_end_b, isub_src_b, ppoly_E_b, ppoly_coefs_b, slp_b, mslp_b, &
+                                    u_sub_b, uh_sub_b, PCM_cell=PCM_b)
+      else
+        call remapping_core_h_block(CS%remapCS, nii, njj, iie, jje, do_ij, nz, h0_b, u0_b, nz, h1_b, u1_b, &
+                                    h_sub_b, h0_eff_b, isrc_start_b, isrc_end_b, isrc_max_b, itgt_start_b, &
+                                    itgt_end_b, isub_src_b, ppoly_E_b, ppoly_coefs_b, slp_b, mslp_b, &
+                                    u_sub_b, uh_sub_b)
       endif
-      if (do_cont) then
-        do k=1,nz
-          work_cont(i,j,k) = (tr_column(ii,jj,k)*h2(ii,jj,k) - tr(i,j,k)*h1(ii,jj,k)) * Idt
-        enddo
-      endif
 
-      ! update tracer concentration
-      do k=1,nz
-        tr(i,j,k) = tr_column(ii,jj,k)
+      iconc_m = iconc(m) ; icont_m = icont(m)
+      do concurrent (k=1:nz, jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
+        i = isb + ii - 1 ; j = jsb + jj - 1
+
+        ! Possibly underflow any very tiny tracer concentrations to 0.  Note that this is not conservative!
+        if (Reg%Tr(m)%conc_underflow > 0.0) then
+          if (abs(u1_b(ii,jj,k)) < Reg%Tr(m)%conc_underflow) u1_b(ii,jj,k) = 0.0
+        endif
+
+        ! Intermediate steps for tendency of tracer concentration and tracer content.
+        if (iconc_m > 0) work_conc(i,j,k,iconc_m) = (u1_b(ii,jj,k) - u0_b(ii,jj,k)) * Idt
+        if (icont_m > 0) work_cont(i,j,k,icont_m) = (u1_b(ii,jj,k)*h1_b(ii,jj,k) - u0_b(ii,jj,k)*h0_b(ii,jj,k)) * Idt
+
+        ! update tracer concentration
+        Reg%Tr(m)%t(i,j,k) = u1_b(ii,jj,k)
       enddo
     enddo
   enddo ; enddo
 
-  !$omp target update from(tr)
-  !$omp target exit data map(release: tr)
-  !$omp target exit data map(delete: h1, h2, tr_src, tr_column, active)
-  deallocate(h1, h2, tr_src, tr_column, active)
-  if (present(PCM_cell)) deallocate(PCM)
+  !$ do m=1,ntr
+    !$omp target update from(Reg%Tr(m)%t)
+    !$omp target exit data map(release: Reg%Tr(m)%t)
+  !$ enddo
+  !$omp target exit data map(release: Reg%Tr(:), Reg)
+  !$ if (present(PCM_cell)) then
+    !$omp target exit data map(release: PCM_cell)
+  !$ endif
+  !$omp target exit data map(release: h_old, h_new)
 
-end subroutine remap_tracer_field
+  ! tendency diagnostics.
+  do m=1,ntr
+    if (iconc(m) > 0) then
+      !$omp target update from(work_conc(:,:,:,iconc(m)))
+      call post_data(Reg%Tr(m)%id_remap_conc, work_conc(:,:,:,iconc(m)), CS%diag)
+    endif
+    if (icont(m) > 0) then
+      !$omp target update from(work_cont(:,:,:,icont(m)))
+      if (Reg%Tr(m)%id_remap_cont > 0) then
+        call post_data(Reg%Tr(m)%id_remap_cont, work_cont(:,:,:,icont(m)), CS%diag)
+      endif
+      if (Reg%Tr(m)%id_remap_cont_2d > 0) then
+        do j = G%jsc,G%jec ; do i = G%isc,G%iec
+          work_2d(i,j) = 0.0
+          do k = 1,GV%ke
+            work_2d(i,j) = work_2d(i,j) + work_cont(i,j,k,icont(m))
+          enddo
+        enddo ; enddo
+        call post_data(Reg%Tr(m)%id_remap_cont_2d, work_2d, CS%diag)
+      endif
+    endif
+  enddo
+
+  !$omp target exit data map(release: h0_b, h1_b, u0_b, u1_b, h0_eff_b, slp_b, mslp_b, ppoly_E_b, ppoly_coefs_b, &
+  !$omp                              h_sub_b, u_sub_b, uh_sub_b, isrc_start_b, isrc_end_b, isrc_max_b, &
+  !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_ij, PCM_b, work_conc, work_cont)
+  deallocate(work_conc, work_cont)
+
+end subroutine ALE_remap_tracers_block
 
 !> This routine sets the thicknesses at velocity points used for vertical remapping.
-!! h_new, h_u and h_v must be on the device, and h_u and h_v are current there on return.
 subroutine ALE_remap_set_h_vel(CS, G, GV, h_new, h_u, h_v, OBC, debug)
   type(ALE_CS),                              intent(in)    :: CS      !< ALE control structure
   type(ocean_grid_type),                     intent(in)    :: G       !< Ocean grid structure
@@ -1121,19 +1151,21 @@ subroutine ALE_remap_set_h_vel(CS, G, GV, h_new, h_u, h_v, OBC, debug)
 
   ! Local variables
   logical :: show_call_tree
-  integer :: i, j, k, nz
+  integer :: i, j, k
 
   show_call_tree = .false.
   if (present(debug)) show_call_tree = debug
   if (show_call_tree) call callTree_enter("ALE_remap_set_h_vel()")
 
-  ! Build the u- and v-velocity grid thicknesses for remapping.
-  nz = GV%ke
+  ! Arrays that are already on the device are used there, while the others are copied.
+  !$omp target enter data map(to: h_new, h_u, h_v)
 
-  do concurrent (k=1:nz, j=G%jsc:G%jec, I=G%IscB:G%IecB, G%mask2dCu(I,j)>0.)
+  ! Build the u- and v-velocity grid thicknesses for remapping.
+
+  do concurrent (k=1:GV%ke, j=G%jsc:G%jec, I=G%IscB:G%IecB, G%mask2dCu(I,j)>0.)
     h_u(I,j,k) = 0.5*(h_new(i,j,k) + h_new(i+1,j,k))
   enddo
-  do concurrent (k=1:nz, J=G%JscB:G%JecB, i=G%isc:G%iec, G%mask2dCv(i,J)>0.)
+  do concurrent (k=1:GV%ke, J=G%JscB:G%JecB, i=G%isc:G%iec, G%mask2dCv(i,J)>0.)
     h_v(i,J,k) = 0.5*(h_new(i,j,k) + h_new(i,j+1,k))
   enddo
 
@@ -1142,21 +1174,19 @@ subroutine ALE_remap_set_h_vel(CS, G, GV, h_new, h_u, h_v, OBC, debug)
 
   ! Take open boundary conditions into account.
   if (associated(OBC)) then
-#ifdef __NVCOMPILER_OPENMP_GPU
-    call MOM_error(FATAL, "ALE_remap_set_h_vel: Open boundary conditions are not supported in GPU builds.")
-#endif
     !$omp target update from(h_new, h_u, h_v)
     call ALE_remap_set_h_vel_OBC(G, GV, h_new, h_u, h_v, OBC)
     !$omp target update to(h_u, h_v)
   endif
+
+  !$omp target exit data map(from: h_u, h_v) map(release: h_new)
 
   if (show_call_tree) call callTree_leave("ALE_remap_set_h_vel()")
 
 end subroutine ALE_remap_set_h_vel
 
 !> This routine sets the thicknesses at velocity points used for vertical remapping using a
-!! combination of the old grid and interface movements.  h_new, h_old, dzInterface, h_u and h_v
-!! must be on the device, and h_u and h_v are current there on return.
+!! combination of the old grid and interface movements.
 subroutine ALE_remap_set_h_vel_via_dz(CS, G, GV, h_new, h_u, h_v, OBC, h_old, dzInterface, debug)
   type(ALE_CS),                              intent(in)    :: CS           !< ALE control structure
   type(ocean_grid_type),                     intent(in)    :: G            !< Ocean grid structure
@@ -1182,22 +1212,24 @@ subroutine ALE_remap_set_h_vel_via_dz(CS, G, GV, h_new, h_u, h_v, OBC, h_old, dz
 
   ! Local variables
   logical :: show_call_tree
-  integer :: i, j, k, nz
+  integer :: i, j, k
 
   show_call_tree = .false.
   if (present(debug)) show_call_tree = debug
   if (show_call_tree) call callTree_enter("ALE_remap_set_h_vel()")
 
-  ! Build the u- and v-velocity grid thicknesses for remapping using the old grid and interface movement.
-  nz = GV%ke
+  ! Arrays that are already on the device are used there, while the others are copied.
+  !$omp target enter data map(to: h_new, h_old, dzInterface, h_u, h_v)
 
-  do concurrent (k=1:nz, j=G%jsc:G%jec, I=G%IscB:G%IecB, G%mask2dCu(I,j)>0.)
+  ! Build the u- and v-velocity grid thicknesses for remapping using the old grid and interface movement.
+
+  do concurrent (k=1:GV%ke, j=G%jsc:G%jec, I=G%IscB:G%IecB, G%mask2dCu(I,j)>0.)
     h_u(I,j,k) = max( 0., 0.5*(h_old(i,j,k) + h_old(i+1,j,k)) + &
             0.5 * (( dzInterface(i,j,k) + dzInterface(i+1,j,k) ) - &
                    ( dzInterface(i,j,k+1) + dzInterface(i+1,j,k+1) )) )
   enddo
 
-  do concurrent (k=1:nz, J=G%JscB:G%JecB, i=G%isc:G%iec, G%mask2dCv(i,J)>0.)
+  do concurrent (k=1:GV%ke, J=G%JscB:G%JecB, i=G%isc:G%iec, G%mask2dCv(i,J)>0.)
     h_v(i,J,k) = max( 0., 0.5*(h_old(i,j,k) + h_old(i,j+1,k)) + &
             0.5 * (( dzInterface(i,j,k) + dzInterface(i,j+1,k) ) - &
                    ( dzInterface(i,j,k+1) + dzInterface(i,j+1,k+1) )) )
@@ -1208,13 +1240,12 @@ subroutine ALE_remap_set_h_vel_via_dz(CS, G, GV, h_new, h_u, h_v, OBC, h_old, dz
 
   ! Take open boundary conditions into account.
   if (associated(OBC)) then
-#ifdef __NVCOMPILER_OPENMP_GPU
-    call MOM_error(FATAL, "ALE_remap_set_h_vel_via_dz: Open boundary conditions are not supported in GPU builds.")
-#endif
     !$omp target update from(h_new, h_u, h_v)
     call ALE_remap_set_h_vel_OBC(G, GV, h_new, h_u, h_v, OBC)
     !$omp target update to(h_u, h_v)
   endif
+
+  !$omp target exit data map(from: h_u, h_v) map(release: h_new, h_old, dzInterface)
 
   if (show_call_tree) call callTree_leave("ALE_remap_set_h_vel()")
 
@@ -1237,64 +1268,65 @@ subroutine ALE_remap_set_h_vel_partial(CS, G, GV, h_mask, h_u, h_v)
                                                                            !! points [H ~> m or kg m-2]
   ! Local variables
   real, dimension(SZI_(G),SZJ_(G)) :: h_tot  ! The vertically summed thicknesses [H ~> m or kg m-2]
+  real, dimension(SZIB_(G),SZJ_(G)) :: h_rsum_u ! The running sums of h_u from the top [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJB_(G)) :: h_rsum_v ! The running sums of h_v from the top [H ~> m or kg m-2]
   real :: h_mask_vel ! A depth below which the thicknesses at a velocity point are masked out [H ~> m or kg m-2]
-  integer :: i, j, k, nz
+  integer :: i, j, k
 
-  nz = GV%ke
-  !$omp target enter data map(alloc: h_tot)
+  ! The thicknesses are current on the device.
+  !$omp target enter data map(alloc: h_tot, h_rsum_u, h_rsum_v)
 
-  do concurrent (j=G%jsc-1:G%jec+1, i=G%isc-1:G%iec+1) DO_LOCALITY(local(k))
+  do concurrent (j=G%jsd:G%jed, i=G%isd:G%ied)
     h_tot(i,j) = 0.0
-    do k=1,nz
-      h_tot(i,j) = h_tot(i,j) + h_mask(i,j,k)
+  enddo
+  do concurrent (j=G%jsc-1:G%jec+1) DO_LOCALITY(local(k))
+    do k=1,GV%ke
+      do concurrent (i=G%isc-1:G%iec+1)
+        h_tot(i,j) = h_tot(i,j) + h_mask(i,j,k)
+      enddo
     enddo
   enddo
 
-  do concurrent (j=G%jsc:G%jec, I=G%IscB:G%IecB, G%mask2dCu(I,j)>0.) DO_LOCALITY(local(h_mask_vel))
-    h_mask_vel = min(h_tot(i,j), h_tot(i+1,j))
-    call apply_partial_cell_mask(G%IsdB, G%IedB, G%jsd, G%jed, nz, I, j, h_u, h_mask_vel)
+  ! Mask out thicknesses to 0 when their running sum exceeds h_mask_vel.
+  do concurrent (j=G%jsc:G%jec, I=G%IscB:G%IecB)
+    h_rsum_u(I,j) = 0.0
+  enddo
+  do concurrent (j=G%jsc:G%jec) DO_LOCALITY(local(k))
+    do k=1,GV%ke
+      do concurrent (I=G%IscB:G%IecB, G%mask2dCu(I,j)>0.) DO_LOCALITY(local(h_mask_vel))
+        h_mask_vel = min(h_tot(i,j), h_tot(i+1,j))
+        if (h_u(I,j,k) > h_mask_vel - h_rsum_u(I,j)) then
+          ! This thickness is reduced because it extends below the shallower neighboring bathymetry.
+          h_u(I,j,k) = max(h_mask_vel - h_rsum_u(I,j), 0.0)
+          h_rsum_u(I,j) = h_mask_vel
+        else
+          h_rsum_u(I,j) = h_rsum_u(I,j) + h_u(I,j,k)
+        endif
+      enddo
+    enddo
   enddo
 
-  do concurrent (J=G%JscB:G%JecB, i=G%isc:G%iec, G%mask2dCv(i,J)>0.) DO_LOCALITY(local(h_mask_vel))
-    h_mask_vel = min(h_tot(i,j), h_tot(i,j+1))
-    call apply_partial_cell_mask(G%isd, G%ied, G%JsdB, G%JedB, nz, i, J, h_v, h_mask_vel)
+  do concurrent (J=G%JscB:G%JecB, i=G%isc:G%iec)
+    h_rsum_v(i,J) = 0.0
+  enddo
+  do concurrent (J=G%JscB:G%JecB) DO_LOCALITY(local(k))
+    do k=1,GV%ke
+      do concurrent (i=G%isc:G%iec, G%mask2dCv(i,J)>0.) DO_LOCALITY(local(h_mask_vel))
+        h_mask_vel = min(h_tot(i,j), h_tot(i,j+1))
+        if (h_v(i,J,k) > h_mask_vel - h_rsum_v(i,J)) then
+          ! This thickness is reduced because it extends below the shallower neighboring bathymetry.
+          h_v(i,J,k) = max(h_mask_vel - h_rsum_v(i,J), 0.0)
+          h_rsum_v(i,J) = h_mask_vel
+        else
+          h_rsum_v(i,J) = h_rsum_v(i,J) + h_v(i,J,k)
+        endif
+      enddo
+    enddo
   enddo
 
-  !$omp target exit data map(delete: h_tot)
+  !$omp target exit data map(release: h_tot, h_rsum_u, h_rsum_v)
 
 end subroutine ALE_remap_set_h_vel_partial
-
-!> Mask out the thicknesses in the column (i,j) of h1 after their running vertical sum exceeds h_mask.
-!! The bounds of h1 are passed so that this works for thicknesses at either velocity point.
-pure subroutine apply_partial_cell_mask(isd, ied, jsd, jed, nz, i, j, h1, h_mask)
-  !$omp declare target
-  integer, intent(in)    :: isd  !< The lower i-bound of h1
-  integer, intent(in)    :: ied  !< The upper i-bound of h1
-  integer, intent(in)    :: jsd  !< The lower j-bound of h1
-  integer, intent(in)    :: jed  !< The upper j-bound of h1
-  integer, intent(in)    :: nz   !< The number of layers in h1
-  integer, value         :: i    !< The i-index of the column
-  integer, value         :: j    !< The j-index of the column
-  real, dimension(isd:ied,jsd:jed,nz), &
-                 intent(inout) :: h1 !< Thicknesses to be masked out after their running vertical sum
-                                     !! exceeds h_mask [H ~> m or kg m-2]
-  real,          intent(in)    :: h_mask !< The depth after which the thicknesses in h1 are
-                                     !! masked out [H ~> m or kg m-2]
-  ! Local variables
-  real :: h1_rsum  ! The running sum of h1 [H ~> m or kg m-2]
-  integer :: k
-
-  h1_rsum = 0.0
-  do k=1,nz
-    if (h1(i,j,k) > h_mask - h1_rsum) then
-      ! This thickness is reduced because it extends below the shallower neighboring bathymetry.
-      h1(i,j,k) = max(h_mask - h1_rsum, 0.0)
-      h1_rsum = h_mask
-    else
-      h1_rsum = h1_rsum + h1(i,j,k)
-    endif
-  enddo
-end subroutine apply_partial_cell_mask
 
 ! Reset thicknesses at velocity points on open boundary condition segments
 subroutine ALE_remap_set_h_vel_OBC(G, GV, h_new, h_u, h_v, OBC)
@@ -1359,8 +1391,7 @@ end subroutine ALE_remap_set_h_vel_OBC
 !! with thicknesses at velocity points taken to be arithmetic averages of tracer thicknesses.
 !! This routine may be called during initialization of the model at time=0, to
 !! remap initial conditions to the model grid.  It is also called during a
-!! time step to update the state.  The thicknesses and velocities must be current on the
-!! device, and u and v are current on the device (but not the host) on return.
+!! time step to update the state.
 subroutine ALE_remap_velocities(CS, G, GV, h_old_u, h_old_v, h_new_u, h_new_v, u, v, debug, &
                                 dt, allow_preserve_variance)
   type(ALE_CS),                              intent(in)    :: CS        !< ALE control structure
@@ -1388,28 +1419,15 @@ subroutine ALE_remap_velocities(CS, G, GV, h_old_u, h_old_v, h_new_u, h_new_v, u
                                                                                       !! correction
 
   ! Local variables
-  real, allocatable :: h1(:,:,:)    ! Block-sized source grid layer thicknesses [H ~> m or kg m-2]
-  real, allocatable :: h2(:,:,:)    ! Block-sized target grid layer thicknesses [H ~> m or kg m-2]
-  real, allocatable :: vel_src(:,:,:) ! Block-sized velocities on the source grid [L T-1 ~> m s-1]
-  real, allocatable :: vel_tgt(:,:,:) ! Block-sized velocities on the target grid [L T-1 ~> m s-1]
   real, dimension(SZIB_(G),SZJ_(G)) :: du2h_tot  ! The rate of change of vertically integrated
                                                  ! 0.5 * rho0 *  u**2 [R Z L2 T-3 ~> W m-2]
   real, dimension(SZI_(G),SZJB_(G)) :: dv2h_tot  ! The rate of change of vertically integrated
                                                  ! 0.5 * rho0 *  v**2 [R Z L2 T-3 ~> W m-2]
-  real :: u2h_tot, v2h_tot   ! The rate of change of vertically integrated 0.5 * rho0 * u**2 or v**2
-                             ! in a column [R Z L2 T-3 ~> W m-2]
   real :: I_dt               ! 1 / dt [T-1 ~> s-1]
-  real :: H_subroundoff      ! A negligible thickness [H ~> m or kg m-2]
-  real :: BBL_h_vel_mask, h_vel_mask ! Copies of the CS thicknesses for masking velocities [H ~> m or kg m-2]
   logical :: variance_option ! Contains the value of allow_preserve_variance when present, else false
-  logical :: conserve_ke     ! If true, apply the KE-conserving correction
-  logical :: mask_vel        ! If true, zero out velocities in thin near-bottom layers
-  logical :: do_u2, do_v2    ! If true, find the remapping change in the depth integrated u**2 or v**2
   logical :: show_call_tree
-  integer :: i, j, k, nz
-  integer :: nIIB, njj, IsbB, IebB, IIe, jsb, jeb, jje, II, jj  ! Block sizes, bounds and indices at u points
-  integer :: nii, nJJB, isb, ieb, JsbB, JebB ! Block sizes and bounds at v points (iie is IIe and JJe is jje)
-  logical, allocatable :: active(:,:) ! True for the ocean columns of a block
+  integer :: nIIB, njj       ! The i and j block sizes for u
+  integer :: nii, nJJB       ! The i and j block sizes for v
 
   show_call_tree = .false.
   if (present(debug)) show_call_tree = debug
@@ -1418,142 +1436,268 @@ subroutine ALE_remap_velocities(CS, G, GV, h_old_u, h_old_v, h_new_u, h_new_v, u
   ! Setup related to KE conservation
   variance_option = .false.
   if (present(allow_preserve_variance)) variance_option=allow_preserve_variance
-  I_dt = 0.0 ; if (present(dt)) I_dt = 1.0 / dt
+  if (present(dt)) I_dt = 1.0 / dt
 
-  do_u2 = (CS%id_remap_delta_integ_u2>0) ; do_v2 = (CS%id_remap_delta_integ_v2>0)
-  conserve_ke = variance_option .and. CS%conserve_ke
-  mask_vel = (CS%BBL_h_vel_mask > 0.0) .and. (CS%h_vel_mask > 0.0)
-  BBL_h_vel_mask = CS%BBL_h_vel_mask ; h_vel_mask = CS%h_vel_mask
-  H_subroundoff = GV%H_subroundoff
+  if (CS%id_remap_delta_integ_u2>0) du2h_tot(:,:) = 0.
+  if (CS%id_remap_delta_integ_v2>0) dv2h_tot(:,:) = 0.
 
-  if ((do_u2 .or. do_v2) .and. .not.present(dt))&
+  if (((CS%id_remap_delta_integ_u2>0) .or. (CS%id_remap_delta_integ_v2>0)) .and. .not.present(dt))&
       call MOM_error(FATAL, "ALE KE diagnostics requires passing dt into ALE_remap_velocities")
-
-  nz = GV%ke
 
   ! --- Remap u profiles from the source vertical grid onto the new target grid.
 
-  nIIB = merge(G%IecB-G%IscB+1, CS%niblock, CS%niblock==0)
-  njj = merge(G%jec-G%jsc+1, CS%njblock, CS%njblock==0)
-  allocate(h1(nIIB,njj,nz), h2(nIIB,njj,nz), vel_src(nIIB,njj,nz), vel_tgt(nIIB,njj,nz), active(nIIB,njj))
-  !$omp target enter data map(alloc: h1, h2, vel_src, vel_tgt, active, du2h_tot)
+  nIIB = CS%niblock ; if (nIIB == 0) nIIB = G%IecB - G%IscB + 1
+  njj = CS%njblock ; if (njj == 0) njj = G%jec - G%jsc + 1
+  ! Arrays that are already on the device are used there, while the others are copied.
+  !$omp target enter data map(to: h_old_u, h_new_u, u, du2h_tot)
+  call ALE_remap_vel_block(CS, GV, G%IsdB, G%IedB, G%jsd, G%jed, G%IscB, G%IecB, G%jsc, G%jec, nIIB, njj, &
+                           G%mask2dCu, h_old_u, h_new_u, u, (variance_option .and. CS%conserve_ke), &
+                           (CS%id_remap_delta_integ_u2>0), I_dt, du2h_tot)
+  !$omp target exit data map(from: u, du2h_tot) map(release: h_old_u, h_new_u)
 
-  if (do_u2) then
-    do concurrent (j=G%jsd:G%jed, I=G%IsdB:G%IedB)
-      du2h_tot(I,j) = 0.
-    enddo
-  endif
-
-  do jsb=G%jsc,G%jec,njj ; do IsbB=G%IscB,G%IecB,nIIB
-    IebB = min(IsbB + nIIB - 1, G%IecB)
-    jeb = min(jsb + njj - 1, G%jec)
-    IIe = IebB - IsbB + 1 ; jje = jeb - jsb + 1
-
-    ! Make a block copy of the start and final grids and the source velocity.  Land columns are
-    ! not remapped.
-    do concurrent (jj=1:jje, II=1:IIe)
-      active(II,jj) = (G%mask2dCu(IsbB+II-1,jsb+jj-1) > 0.)
-    enddo
-    do concurrent (k=1:nz, jj=1:jje, II=1:IIe) DO_LOCALITY(local(I, j))
-      I = IsbB + II - 1 ; j = jsb + jj - 1
-      if (G%mask2dCu(I,j)>0.) then
-        h1(II,jj,k) = h_old_u(I,j,k)
-        h2(II,jj,k) = h_new_u(I,j,k)
-        vel_src(II,jj,k) = u(I,j,k)
-      else
-        h1(II,jj,k) = 0.0 ; h2(II,jj,k) = 0.0 ; vel_src(II,jj,k) = 0.0
-      endif
-    enddo
-
-    call remapping_core_h_columns(CS%vel_remapCS, nz, nz, nIIB, njj, IIe, jje, active, h1, vel_src, h2, vel_tgt)
-
-    do concurrent (jj=1:jje, II=1:IIe, G%mask2dCu(IsbB+II-1,jsb+jj-1)>0.) DO_LOCALITY(local(I, j, k, u2h_tot))
-      I = IsbB + II - 1 ; j = jsb + jj - 1
-
-      call remapped_vel_corrections(nz, nIIB, njj, II, jj, h1, h2, vel_src, vel_tgt, &
-                                    conserve_ke, H_subroundoff, do_u2, I_dt, mask_vel, BBL_h_vel_mask, &
-                                    h_vel_mask, u2h_tot)
-      if (do_u2) du2h_tot(I,j) = u2h_tot
-
-      ! Copy the column of new velocities back to the 3-d array
-      do k=1,nz
-        u(I,j,k) = vel_tgt(II,jj,k)
-      enddo !k
-    enddo
-  enddo ; enddo
-
-  if (do_u2) then
-    !$omp target update from(du2h_tot)
-    call post_data(CS%id_remap_delta_integ_u2, du2h_tot, CS%diag)
-  endif
-
-  !$omp target exit data map(delete: h1, h2, vel_src, vel_tgt, active, du2h_tot)
-  deallocate(h1, h2, vel_src, vel_tgt, active)
+  if (CS%id_remap_delta_integ_u2>0) call post_data(CS%id_remap_delta_integ_u2, du2h_tot, CS%diag)
 
   if (show_call_tree) call callTree_waypoint("u remapped (ALE_remap_velocities)")
 
 
   ! --- Remap v profiles from the source vertical grid onto the new target grid.
 
-  nii = merge(G%iec-G%isc+1, CS%niblock, CS%niblock==0)
-  nJJB = merge(G%JecB-G%JscB+1, CS%njblock, CS%njblock==0)
-  allocate(h1(nii,nJJB,nz), h2(nii,nJJB,nz), vel_src(nii,nJJB,nz), vel_tgt(nii,nJJB,nz), active(nii,nJJB))
-  !$omp target enter data map(alloc: h1, h2, vel_src, vel_tgt, active, dv2h_tot)
+  nii = CS%niblock ; if (nii == 0) nii = G%iec - G%isc + 1
+  nJJB = CS%njblock ; if (nJJB == 0) nJJB = G%JecB - G%JscB + 1
+  ! Arrays that are already on the device are used there, while the others are copied.
+  !$omp target enter data map(to: h_old_v, h_new_v, v, dv2h_tot)
+  call ALE_remap_vel_block(CS, GV, G%isd, G%ied, G%JsdB, G%JedB, G%isc, G%iec, G%JscB, G%JecB, nii, nJJB, &
+                           G%mask2dCv, h_old_v, h_new_v, v, (variance_option .and. CS%conserve_ke), &
+                           (CS%id_remap_delta_integ_v2>0), I_dt, dv2h_tot)
+  !$omp target exit data map(from: v, dv2h_tot) map(release: h_old_v, h_new_v)
 
-  if (do_v2) then
-    do concurrent (J=G%JsdB:G%JedB, i=G%isd:G%ied)
-      dv2h_tot(i,J) = 0.
-    enddo
-  endif
-
-  do JsbB=G%JscB,G%JecB,nJJB ; do isb=G%isc,G%iec,nii
-    ieb = min(isb + nii - 1, G%iec)
-    JebB = min(JsbB + nJJB - 1, G%JecB)
-    iie = ieb - isb + 1 ; JJe = JebB - JsbB + 1
-
-    do concurrent (JJ=1:JJe, ii=1:iie)
-      active(ii,JJ) = (G%mask2dCv(isb+ii-1,JsbB+JJ-1) > 0.)
-    enddo
-    do concurrent (k=1:nz, JJ=1:JJe, ii=1:iie) DO_LOCALITY(local(i, J))
-      i = isb + ii - 1 ; J = JsbB + JJ - 1
-      if (G%mask2dCv(i,J)>0.) then
-        h1(ii,JJ,k) = h_old_v(i,J,k)
-        h2(ii,JJ,k) = h_new_v(i,J,k)
-        vel_src(ii,JJ,k) = v(i,J,k)
-      else
-        h1(ii,JJ,k) = 0.0 ; h2(ii,JJ,k) = 0.0 ; vel_src(ii,JJ,k) = 0.0
-      endif
-    enddo
-
-    call remapping_core_h_columns(CS%vel_remapCS, nz, nz, nii, nJJB, iie, JJe, active, h1, vel_src, h2, vel_tgt)
-
-    do concurrent (JJ=1:JJe, ii=1:iie, G%mask2dCv(isb+ii-1,JsbB+JJ-1)>0.) DO_LOCALITY(local(i, J, k, v2h_tot))
-      i = isb + ii - 1 ; J = JsbB + JJ - 1
-
-      call remapped_vel_corrections(nz, nii, nJJB, ii, JJ, h1, h2, vel_src, vel_tgt, &
-                                    conserve_ke, H_subroundoff, do_v2, I_dt, mask_vel, BBL_h_vel_mask, &
-                                    h_vel_mask, v2h_tot)
-      if (do_v2) dv2h_tot(i,J) = v2h_tot
-
-      ! Copy the column of new velocities back to the 3-d array
-      do k=1,nz
-        v(i,J,k) = vel_tgt(ii,JJ,k)
-      enddo !k
-    enddo
-  enddo ; enddo
-
-  if (do_v2) then
-    !$omp target update from(dv2h_tot)
-    call post_data(CS%id_remap_delta_integ_v2, dv2h_tot, CS%diag)
-  endif
-
-  !$omp target exit data map(delete: h1, h2, vel_src, vel_tgt, active, dv2h_tot)
-  deallocate(h1, h2, vel_src, vel_tgt, active)
+  if (CS%id_remap_delta_integ_v2>0) call post_data(CS%id_remap_delta_integ_v2, dv2h_tot, CS%diag)
 
   if (show_call_tree) call callTree_waypoint("v remapped (ALE_remap_velocities)")
   if (show_call_tree) call callTree_leave("ALE_remap_velocities()")
 
 end subroutine ALE_remap_velocities
+
+!> Remaps a velocity component between the old and new grids with the block remapping routines, working
+!! on blocks of nib by njb velocity points.  The array bounds are arguments so that this serves both
+!! velocity components.
+subroutine ALE_remap_vel_block(CS, GV, isd, ied, jsd, jed, is, ie, js, je, nib, njb, mask, h_old, h_new, &
+                               vel, conserve_ke, do_ke_diag, I_dt, du2h_tot)
+  type(ALE_CS),            intent(in) :: CS  !< ALE control structure
+  type(verticalGrid_type), intent(in) :: GV  !< Ocean vertical grid structure
+  integer,                 intent(in) :: isd !< The lower i memory bound of the velocity arrays
+  integer,                 intent(in) :: ied !< The upper i memory bound of the velocity arrays
+  integer,                 intent(in) :: jsd !< The lower j memory bound of the velocity arrays
+  integer,                 intent(in) :: jed !< The upper j memory bound of the velocity arrays
+  integer,                 intent(in) :: is  !< The first i index of the velocity points to remap
+  integer,                 intent(in) :: ie  !< The last i index of the velocity points to remap
+  integer,                 intent(in) :: js  !< The first j index of the velocity points to remap
+  integer,                 intent(in) :: je  !< The last j index of the velocity points to remap
+  integer,                 intent(in) :: nib !< The i block size, at the staggering of the velocity
+                                             !! points being worked on
+  integer,                 intent(in) :: njb !< The j block size, at the staggering of the velocity
+                                             !! points being worked on
+  real, dimension(isd:ied,jsd:jed),          intent(in)    :: mask  !< The land mask at velocity points [nondim]
+  real, dimension(isd:ied,jsd:jed,SZK_(GV)), intent(in)    :: h_old !< Source grid thickness at velocity
+                                                                    !! points [H ~> m or kg m-2]
+  real, dimension(isd:ied,jsd:jed,SZK_(GV)), intent(in)    :: h_new !< Destination grid thickness at velocity
+                                                                    !! points [H ~> m or kg m-2]
+  real, dimension(isd:ied,jsd:jed,SZK_(GV)), intent(inout) :: vel   !< A velocity component [L T-1 ~> m s-1]
+  logical,                 intent(in) :: conserve_ke !< If true, correct the baroclinic velocity to conserve KE
+  logical,                 intent(in) :: do_ke_diag  !< If true, find du2h_tot
+  real,                    intent(in) :: I_dt        !< 1 / dt [T-1 ~> s-1]
+  real, dimension(isd:ied,jsd:jed),          intent(inout) :: du2h_tot !< The rate of change of vertically
+                                                       !! integrated vel**2 [H L2 T-3 ~> m3 s-3 or kg s-3]
+
+  ! Local variables
+  real, dimension(nib,njb,SZK_(GV)) :: &
+    h0_b, &       ! Source grid thicknesses in the block [H ~> m or kg m-2]
+    h1_b, &       ! Target grid thicknesses in the block [H ~> m or kg m-2]
+    u0_b, &       ! Velocities on the source grid in the block [L T-1 ~> m s-1]
+    u1_b, &       ! Velocities on the target grid in the block [L T-1 ~> m s-1]
+    h0_eff_b, &   ! Effective thicknesses of the source cells [H ~> m or kg m-2]
+    slp_b, &      ! Work array for the PLM slopes [L T-1 ~> m s-1]
+    mslp_b        ! Work array for the monotonized PLM slopes [L T-1 ~> m s-1]
+  real, dimension(nib,njb,SZK_(GV),2) :: &
+    ppoly_E_b, &  ! Edge values of the reconstructions [L T-1 ~> m s-1]
+    ppoly_coefs_b ! Coefficients of the reconstructions [L T-1 ~> m s-1]
+  real, dimension(nib,njb,2*SZK_(GV)+1) :: &
+    h_sub_b, &    ! Sub-cell thicknesses [H ~> m or kg m-2]
+    u_sub_b, &    ! Sub-cell velocities [L T-1 ~> m s-1]
+    uh_sub_b      ! Sub-cell integrals [H L T-1 ~> m2 s-1 or kg m-1 s-1]
+  integer, dimension(nib,njb,SZK_(GV)) :: &
+    isrc_start_b, isrc_end_b, isrc_max_b, & ! First, last and thickest sub-cells of each source cell
+    itgt_start_b, itgt_end_b                ! First and last sub-cells of each target cell
+  integer, dimension(nib,njb,2*SZK_(GV)+1) :: isub_src_b ! Source cell of each sub-cell
+  logical, dimension(nib,njb) :: do_ij   ! True for the ocean columns of the block
+  real, dimension(nib,njb) :: &
+    u2h_tot, &    ! The vertically integrated vel**2 [H L2 T-2 ~> m3 s-2 or kg s-2]
+    u_bt, &       ! Depth-averaged velocity [L T-1 ~> m s-1]
+    h2_tot, &     ! The total target thickness [H ~> m or kg m-2]
+    ke_c_src, &   ! \int [vel_c]^2 dz on the source grid [H L2 T-2 ~> m3 s-2]
+    ke_c_tgt, &   ! \int [vel_c]^2 dz on the target grid [H L2 T-2 ~> m3 s-2]
+    rescale_coef, & ! Factor that scales the baroclinic velocity to conserve ke [nondim]
+    h_from_bot    ! The distance between the top of a layer and the seafloor [H ~> m or kg m-2]
+  logical, dimension(nib,njb) :: near_bot ! True while a column is still within the near-bottom region
+  real :: h_BBL   ! The thickness of the near-bottom region in which to mask velocities [H ~> m or kg m-2]
+  real :: h_thin  ! A layer thickness below which near-bottom velocities are masked [H ~> m or kg m-2]
+  logical :: mask_bottom ! If true, zero out velocities in thin layers near the seafloor
+  logical :: bad  ! True if the grid intersection failed
+  logical :: host_remap ! If true, remap each column on the host with remapping_core_h
+  integer :: i, j, k, nz, isb, ieb, jsb, jeb, iie, jje, ii, jj
+
+  nz = GV%ke
+  h_BBL = CS%BBL_h_vel_mask ; h_thin = CS%h_vel_mask
+  mask_bottom = (h_BBL > 0.0) .and. (h_thin > 0.0)
+  ! Settings that the block remapping routines do not support use the column remapping on the host.
+  host_remap = .not.remapping_block_supported(CS%vel_remapCS)
+
+  !$omp target enter data map(alloc: h0_b, h1_b, u0_b, u1_b, h0_eff_b, slp_b, mslp_b, ppoly_E_b, ppoly_coefs_b, &
+  !$omp                              h_sub_b, u_sub_b, uh_sub_b, isrc_start_b, isrc_end_b, isrc_max_b, &
+  !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_ij, u2h_tot, u_bt, h2_tot, &
+  !$omp                              ke_c_src, ke_c_tgt, rescale_coef, h_from_bot, near_bot)
+
+  do jsb=js,je,njb ; do isb=is,ie,nib
+    ieb = min(isb + nib - 1, ie) ; jeb = min(jsb + njb - 1, je)
+    iie = ieb - isb + 1 ; jje = jeb - jsb + 1
+
+    ! Make a block copy of the start and final grids and the source velocity
+    do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      do_ij(ii,jj) = (mask(i,j) > 0.)
+    enddo
+    do concurrent (k=1:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      h0_b(ii,jj,k) = h_old(i,j,k)
+      h1_b(ii,jj,k) = h_new(i,j,k)
+      u0_b(ii,jj,k) = vel(i,j,k)
+    enddo
+
+    if (do_ke_diag) then
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+        u2h_tot(ii,jj) = 0.
+      enddo
+      do concurrent (jj=1:jje)
+        do k=1,nz
+          do concurrent (ii=1:iie, do_ij(ii,jj))
+            u2h_tot(ii,jj) = u2h_tot(ii,jj) - h0_b(ii,jj,k) * (u0_b(ii,jj,k)**2)
+          enddo
+        enddo
+      enddo
+    endif
+
+    if (host_remap) then
+      !$omp target update from(do_ij, h0_b, h1_b, u0_b)
+      do jj=1,jje ; do ii=1,iie ; if (do_ij(ii,jj)) then
+        call remapping_core_h(CS%vel_remapCS, nz, h0_b(ii,jj,:), u0_b(ii,jj,:), nz, h1_b(ii,jj,:), u1_b(ii,jj,:))
+      endif ; enddo ; enddo
+      !$omp target update to(u1_b)
+    else
+      call intersect_src_tgt_grids_block(nib, njb, iie, jje, do_ij, nz, h0_b, nz, h1_b, h_sub_b, h0_eff_b, &
+                                         isrc_start_b, isrc_end_b, isrc_max_b, itgt_start_b, itgt_end_b, &
+                                         isub_src_b, bad)
+      if (bad) call MOM_error(FATAL, &
+          "MOM_ALE, ALE_remap_velocities: intersect_src_tgt_grids: THIS SHOULD NEVER HAPPEN!")
+      call remapping_core_h_block(CS%vel_remapCS, nib, njb, iie, jje, do_ij, nz, h0_b, u0_b, nz, h1_b, u1_b, &
+                                  h_sub_b, h0_eff_b, isrc_start_b, isrc_end_b, isrc_max_b, itgt_start_b, &
+                                  itgt_end_b, isub_src_b, ppoly_E_b, ppoly_coefs_b, slp_b, mslp_b, &
+                                  u_sub_b, uh_sub_b)
+    endif
+
+    if (conserve_ke) then
+      ! Conserve ke by correcting baroclinic component.
+      ! Assumes total depth doesn't change during remap, and
+      ! that \int u(z) dz doesn't change during remap.
+      ! First get barotropic component
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+        u_bt(ii,jj) = 0.0 ; h2_tot(ii,jj) = 0.0
+        ke_c_src(ii,jj) = 0.0 ; ke_c_tgt(ii,jj) = 0.0
+      enddo
+      do concurrent (jj=1:jje)
+        do k=1,nz
+          do concurrent (ii=1:iie, do_ij(ii,jj))
+            u_bt(ii,jj) = u_bt(ii,jj) + h1_b(ii,jj,k) * u1_b(ii,jj,k) ! Dimensions [H L T-1 ~> m2 s-1 or kg m-1 s-1]
+            h2_tot(ii,jj) = h2_tot(ii,jj) + h1_b(ii,jj,k)
+          enddo
+        enddo
+      enddo
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+        u_bt(ii,jj) = u_bt(ii,jj) / (h2_tot(ii,jj) + GV%H_subroundoff) ! Dimensions return to [L T-1 ~> m s-1]
+      enddo
+      ! Next get baroclinic ke = \int (u-u_bt)^2 from source and target
+      do concurrent (jj=1:jje)
+        do k=1,nz
+          do concurrent (ii=1:iie, do_ij(ii,jj))
+            ke_c_src(ii,jj) = ke_c_src(ii,jj) + h0_b(ii,jj,k) * (u0_b(ii,jj,k) - u_bt(ii,jj))**2
+            ke_c_tgt(ii,jj) = ke_c_tgt(ii,jj) + h1_b(ii,jj,k) * (u1_b(ii,jj,k) - u_bt(ii,jj))**2
+          enddo
+        enddo
+      enddo
+      ! Next rescale baroclinic component on target grid to conserve ke
+      ! The values 1.5625 = 1.25**2 and 1.25 below mean that the KE-conserving
+      ! correction cannot amplify the baroclinic part of velocity by more
+      ! than 25%. This threshold is somewhat arbitrary. It was added to
+      ! prevent unstable behavior when the amplification factor is large.
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+        if (ke_c_src(ii,jj) < 1.5625 * ke_c_tgt(ii,jj)) then
+          rescale_coef(ii,jj) = sqrt(ke_c_src(ii,jj) / ke_c_tgt(ii,jj))
+        else
+          rescale_coef(ii,jj) = 1.25
+        endif
+      enddo
+      do concurrent (k=1:nz, jj=1:jje, ii=1:iie, do_ij(ii,jj))
+        u1_b(ii,jj,k) = u_bt(ii,jj) + rescale_coef(ii,jj) * (u1_b(ii,jj,k) - u_bt(ii,jj))
+      enddo
+    endif
+
+    if (do_ke_diag) then
+      do concurrent (jj=1:jje)
+        do k=1,nz
+          do concurrent (ii=1:iie, do_ij(ii,jj))
+            u2h_tot(ii,jj) = u2h_tot(ii,jj) + h1_b(ii,jj,k) * (u1_b(ii,jj,k)**2)
+          enddo
+        enddo
+      enddo
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
+        i = isb + ii - 1 ; j = jsb + jj - 1
+        du2h_tot(i,j) = u2h_tot(ii,jj) * I_dt
+      enddo
+    endif
+
+    if (mask_bottom) then
+      ! Zero out velocities in thin layers near the seafloor
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+        h_from_bot(ii,jj) = 0.0
+        near_bot(ii,jj) = .true.
+      enddo
+      do concurrent (jj=1:jje)
+        do k=nz,1,-1
+          do concurrent (ii=1:iie, do_ij(ii,jj) .and. near_bot(ii,jj))
+            h_from_bot(ii,jj) = h_from_bot(ii,jj) + h1_b(ii,jj,k)
+            if (h_from_bot(ii,jj) > h_BBL) then
+              near_bot(ii,jj) = .false.
+            elseif (h1_b(ii,jj,k) <= h_thin) then
+              ! Set the velocity to zero in thin, near-bottom layers.
+              u1_b(ii,jj,k) = 0.0
+            endif
+          enddo
+        enddo
+      enddo
+    endif
+
+    ! Copy the new velocities back to the 3-d array
+    do concurrent (k=1:nz, jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      vel(i,j,k) = u1_b(ii,jj,k)
+    enddo
+  enddo ; enddo
+
+  !$omp target exit data map(release: h0_b, h1_b, u0_b, u1_b, h0_eff_b, slp_b, mslp_b, ppoly_E_b, ppoly_coefs_b, &
+  !$omp                              h_sub_b, u_sub_b, uh_sub_b, isrc_start_b, isrc_end_b, isrc_max_b, &
+  !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_ij, u2h_tot, u_bt, h2_tot, &
+  !$omp                              ke_c_src, ke_c_tgt, rescale_coef, h_from_bot, near_bot)
+
+end subroutine ALE_remap_vel_block
 
 !> Interpolate to find an updated array of values at interfaces after remapping.
 subroutine ALE_remap_interface_vals(CS, G, GV, h_old, h_new, int_val)
@@ -1639,136 +1783,6 @@ subroutine ALE_remap_vertex_vals(CS, G, GV, h_old, h_new, vert_val)
   endif ; enddo ; enddo
 
 end subroutine ALE_remap_vertex_vals
-
-
-
-!> Applies the corrections to the column (ii,jj) of the block of remapped velocities in
-!! ALE_remap_velocities: the KE-conserving correction to the baroclinic velocity, the change in the
-!! depth integral of the squared velocity for the diagnostics, and the zeroing of velocities in thin
-!! near-bottom layers.  The work is done on contiguous copies of the column.
-pure subroutine remapped_vel_corrections(nz, nib, njb, ii, jj, h1_blk, h2_blk, vel_src_blk, vel_tgt_blk, &
-                                         conserve_ke, H_subroundoff, do_vel2, I_dt, mask_vel, BBL_h_vel_mask, &
-                                         h_vel_mask, dvel2h_tot)
-  !$omp declare target
-  integer, intent(in)    :: nz          !< The number of layers in each column
-  integer, intent(in)    :: nib         !< The i-size of the block arrays
-  integer, intent(in)    :: njb         !< The j-size of the block arrays
-  integer, value         :: ii          !< The block-local i index of the column
-  integer, value         :: jj          !< The block-local j index of the column
-  real,    intent(in)    :: h1_blk(nib,njb,nz)  !< Source grid layer thicknesses [H ~> m or kg m-2]
-  real,    intent(in)    :: h2_blk(nib,njb,nz)  !< Target grid layer thicknesses [H ~> m or kg m-2]
-  real,    intent(in)    :: vel_src_blk(nib,njb,nz) !< Velocities on the source grid [L T-1 ~> m s-1]
-  real,    intent(inout) :: vel_tgt_blk(nib,njb,nz) !< Velocities remapped to the target grid [L T-1 ~> m s-1]
-  logical, intent(in)    :: conserve_ke !< If true, apply the KE-conserving correction
-  real,    intent(in)    :: H_subroundoff !< A negligible thickness [H ~> m or kg m-2]
-  logical, intent(in)    :: do_vel2     !< If true, find dvel2h_tot
-  real,    intent(in)    :: I_dt        !< 1 / dt [T-1 ~> s-1]
-  logical, intent(in)    :: mask_vel    !< If true, zero out velocities in thin near-bottom layers
-  real,    intent(in)    :: BBL_h_vel_mask !< The thickness of a bottom boundary layer within which
-                                        !! velocities in thin layers are zeroed out [H ~> m or kg m-2]
-  real,    intent(in)    :: h_vel_mask  !< A thickness below which near-bottom layers are zeroed out [H ~> m or kg m-2]
-  real,    intent(out)   :: dvel2h_tot  !< The rate of change of vertically integrated
-                                        !! 0.5 * rho0 * vel**2 [R Z L2 T-3 ~> W m-2], set if do_vel2 is true
-  ! Local variables
-  real :: rescale_coef  ! Factor that scales the baroclinic velocity to conserve ke [nondim]
-  real :: vel_bt        ! Depth-averaged velocity [L T-1 ~> m s-1]
-  real :: h2_tot        ! The total target grid thickness [H ~> m or kg m-2]
-  real :: ke_c_src, ke_c_tgt ! \int [u_c or v_c]^2 dz on src and tgt grids [H L2 T-2 ~> m3 s-2]
-  real :: vel2h_tot     ! The vertically integrated velocity squared [H L2 T-2 ~> m3 s-2 or kg s-2]
-  ! These column copies have a fixed size on GPU builds; see the note on fixed_col_extent.
-  real :: h1(WSZK_(nz))      ! Source grid layer thicknesses [H ~> m or kg m-2]
-  real :: h2(WSZK_(nz))      ! Target grid layer thicknesses [H ~> m or kg m-2]
-  real :: vel_src(WSZK_(nz)) ! Velocities on the source grid [L T-1 ~> m s-1]
-  real :: vel_tgt(WSZK_(nz)) ! Velocities remapped to the target grid [L T-1 ~> m s-1]
-  integer :: k
-
-  do k=1,nz
-    h1(k) = h1_blk(ii,jj,k) ; h2(k) = h2_blk(ii,jj,k)
-    vel_src(k) = vel_src_blk(ii,jj,k) ; vel_tgt(k) = vel_tgt_blk(ii,jj,k)
-  enddo
-
-  dvel2h_tot = 0.0
-  if (do_vel2) then
-    vel2h_tot = 0.
-    do k=1,nz
-      vel2h_tot = vel2h_tot - h1(k) * (vel_src(k)**2)
-    enddo
-  endif
-
-  if (conserve_ke) then
-  ! Conserve ke by correcting baroclinic component.
-  ! Assumes total depth doesn't change during remap, and
-  ! that \int u(z) dz doesn't change during remap.
-    ! First get barotropic component
-    vel_bt = 0.0
-    do k=1,nz
-      vel_bt = vel_bt + h2(k) * vel_tgt(k) ! Dimensions [H L T-1 ~> m2 s-1 or kg m-1 s-1]
-    enddo
-    h2_tot = 0.0
-    do k=1,nz
-      h2_tot = h2_tot + h2(k)
-    enddo
-    vel_bt = vel_bt / (h2_tot + H_subroundoff) ! Dimensions return to [L T-1 ~> m s-1]
-    ! Next get baroclinic ke = \int (u-u_bt)^2 from source and target
-    ke_c_src = 0.0
-    ke_c_tgt = 0.0
-    do k=1,nz
-      ke_c_src = ke_c_src + h1(k) * (vel_src(k) - vel_bt)**2
-      ke_c_tgt = ke_c_tgt + h2(k) * (vel_tgt(k) - vel_bt)**2
-    enddo
-    ! Next rescale baroclinic component on target grid to conserve ke
-    ! The values 1.5625 = 1.25**2 and 1.25 below mean that the KE-conserving
-    ! correction cannot amplify the baroclinic part of velocity by more
-    ! than 25%. This threshold is somewhat arbitrary. It was added to
-    ! prevent unstable behavior when the amplification factor is large.
-    if (ke_c_src < 1.5625 * ke_c_tgt) then
-      rescale_coef = sqrt(ke_c_src / ke_c_tgt)
-    else
-      rescale_coef = 1.25
-    endif
-    do k=1,nz
-      vel_tgt(k) = vel_bt + rescale_coef * (vel_tgt(k) - vel_bt)
-    enddo
-  endif
-
-  if (do_vel2) then
-    do k=1,nz
-      vel2h_tot = vel2h_tot + h2(k) * (vel_tgt(k)**2)
-    enddo
-    dvel2h_tot = vel2h_tot * I_dt
-  endif
-
-  if (mask_vel) call mask_near_bottom_vel(vel_tgt, h2, BBL_h_vel_mask, h_vel_mask, nz)
-
-  do k=1,nz ; vel_tgt_blk(ii,jj,k) = vel_tgt(k) ; enddo
-
-end subroutine remapped_vel_corrections
-
-!> Zero out velocities in a column in very thin layers near the seafloor
-pure subroutine mask_near_bottom_vel(vel, h, h_BBL, h_thin, nk)
-  !$omp declare target
-  integer, intent(in)    :: nk      !< The number of layers in this column
-  real,    intent(inout) :: vel(nk) !< The velocity component being zeroed out [L T-1 ~> m s-1]
-  real,    intent(in)    :: h(nk)   !< The layer thicknesses at velocity points  [H ~> m or kg m-2]
-  real,    intent(in)    :: h_BBL   !< The thickness of the near-bottom region over which to apply
-                                    !! the filtering [H ~> m or kg m-2]
-  real,    intent(in)    :: h_thin  !< A layer thickness below which the filtering is applied [H ~> m or kg m-2]
-
-  ! Local variables
-  real :: h_from_bot  ! The distance between the top of a layer and the seafloor [H ~> m or kg m-2]
-  integer :: k
-
-  if ((h_BBL < 0.0) .or. (h_thin < 0.0)) return
-
-  h_from_bot = 0.0
-  do k=nk,1,-1
-    h_from_bot = h_from_bot + h(k)
-    if (h_from_bot > h_BBL) return
-    ! Set the velocity to zero in thin, near-bottom layers.
-    if (h(k) <= h_thin) vel(k) = 0.0
-  enddo !k
-
-end subroutine mask_near_bottom_vel
 
 
 !> Remaps a single scalar between grids described by thicknesses h_src and h_dst.
