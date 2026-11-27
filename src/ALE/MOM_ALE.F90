@@ -37,8 +37,8 @@ use MOM_regridding,       only : regriddingDefaultMinThickness
 use MOM_regridding,       only : regridding_CS, set_regrid_params, write_regrid_file
 use MOM_regridding,       only : getCoordinateInterfaces
 use MOM_regridding,       only : getCoordinateUnits, getCoordinateShortName
-use MOM_regridding,       only : getStaticThickness
-use MOM_remapping,        only : initialize_remapping, end_remapping
+use MOM_regridding,       only : getStaticThickness, regridding_block_supported
+use MOM_remapping,        only : initialize_remapping, end_remapping, remapping_block_supported
 use MOM_remapping,        only : remapping_core_h, remapping_core_w, remapping_core_h_columns
 use MOM_remapping,        only : remappingSchemesDoc, remappingDefaultScheme
 use MOM_remapping,        only : interpolate_column, reintegrate_column
@@ -51,7 +51,6 @@ use MOM_verticalGrid,     only : get_thickness_units, verticalGrid_type
 
 !use regrid_consts,       only : coordinateMode, DEFAULT_COORDINATE_MODE
 use regrid_consts,        only : coordinateUnits, coordinateMode, state_dependent
-use regrid_consts,        only : REGRIDDING_ZSTAR
 use regrid_edge_values,   only : edge_values_implicit_h4
 use PLM_functions,        only : PLM_reconstruction, PLM_boundary_extrapolation
 use PLM_functions,        only : PLM_extrapolate_slope, PLM_monotonized_slope, PLM_slope_wa
@@ -105,11 +104,11 @@ type, public :: ALE_CS ; private
   logical :: conserve_ke    !< Apply a correction to the baroclinic velocity after remapping to
                             !! conserve KE.
 
+  integer :: niblock        !< The i block size used in the regridding and remapping calculations [nondim]
+  integer :: njblock        !< The j block size used in the regridding and remapping calculations [nondim]
+
   logical :: debug   !< If true, write verbose checksums for debugging purposes.
   logical :: show_call_tree !< For debugging
-
-  integer :: niblock !< The i-direction block size used in the remapping calculations [nondim]
-  integer :: njblock !< The j-direction block size used in the remapping calculations [nondim]
 
   ! for diagnostics
   type(diag_ctrl), pointer           :: diag                          !< structure to regulate output
@@ -209,12 +208,13 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
                                                          ! for sharing parameters.
   real :: h_neglect, h_neglect_edge ! small thicknesses [H ~> m or kg m-2]
 #ifdef __NVCOMPILER_OPENMP_GPU
-  integer, parameter :: default_niblock = 0, default_njblock = 0
-  character(len=30) :: coord_mode   ! The vertical coordinate mode
+  integer, parameter :: default_niblock = 0  ! Default i block size for the block calculations
+  integer, parameter :: default_njblock = 0  ! Default j block size for the block calculations
   logical :: split, alt_split, remap_aux, offline, ice_shelf  ! Settings that GPU builds can not use with ALE
   integer :: nOBC_segments          ! The number of open boundary segments
 #else
-  integer, parameter :: default_niblock = 0, default_njblock = 1
+  integer, parameter :: default_niblock = 0  ! Default i block size for the block calculations
+  integer, parameter :: default_njblock = 1  ! Default j block size for the block calculations
 #endif
 
   if (associated(CS)) then
@@ -373,27 +373,20 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
   call get_param(param_file, "MOM", "DEBUG", CS%debug, &
                  "If true, write out verbose debugging data.", &
                  default=.false., debuggingParam=.true.)
-
   call get_param(param_file, mdl, "ALE_NIBLOCK", CS%niblock, &
-                 "The i-direction block size used to hold the per-column working arrays in the "//&
-                 "ALE regridding and remapping calculations.  The default 0 setting dynamically "//&
-                 "uses the full width of the columns being worked on.", &
+                 "The i-direction block size used in the regridding and remapping "//&
+                 "calculations. A value of 0 uses the full computational i-domain extent.", &
                  default=default_niblock, layoutParam=.true.)
   call get_param(param_file, mdl, "ALE_NJBLOCK", CS%njblock, &
-                 "The j-direction block size used to hold the per-column working arrays in the "//&
-                 "ALE regridding and remapping calculations.  The default 0 setting dynamically "//&
-                 "uses the full width of the columns being worked on.", &
+                 "The j-direction block size used in the regridding and remapping "//&
+                 "calculations. A value of 0 uses the full computational j-domain extent.", &
                  default=default_njblock, layoutParam=.true.)
-  if (CS%niblock < 0) call MOM_error(FATAL, "ALE_init: ALE_NIBLOCK must be nonnegative; "//&
-                                            "use 0 to select the full width.")
-  if (CS%njblock < 0) call MOM_error(FATAL, "ALE_init: ALE_NJBLOCK must be nonnegative; "//&
-                                            "use 0 to select the full width.")
+  if (CS%niblock < 0) call MOM_error(FATAL, "ALE_init: ALE_NIBLOCK must be nonnegative.")
+  if (CS%njblock < 0) call MOM_error(FATAL, "ALE_init: ALE_NJBLOCK must be nonnegative.")
   call set_regrid_params(CS%regridCS, niblock=CS%niblock, njblock=CS%njblock)
 
 #ifdef __NVCOMPILER_OPENMP_GPU
-  ! These are the features that the GPU port of the ALE regridding and remapping does not support.
-  call get_param(param_file, mdl, "REGRIDDING_COORDINATE_MODE", coord_mode, &
-                 default=DEFAULT_COORDINATE_MODE, do_not_log=.true.)
+  ! These are the other features that the GPU port of the ALE regridding and remapping does not support.
   call get_param(param_file, mdl, "SPLIT", split, default=.true., do_not_log=.true.)
   call get_param(param_file, mdl, "SPLIT_RK2B", alt_split, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "REMAP_AUXILIARY_VARS", remap_aux, default=.false., do_not_log=.true.)
@@ -401,18 +394,7 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
   call get_param(param_file, mdl, "ICE_SHELF", ice_shelf, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "OBC_NUMBER_OF_SEGMENTS", nOBC_segments, default=0, do_not_log=.true.)
   if (GV%ke > fixed_col_extent) call MOM_error(FATAL, "ALE_init: GPU builds of the ALE require "//&
-      "GV%ke <= fixed_col_extent; increase fixed_col_extent in MOM_ALE.F90, MOM_remapping.F90, "//&
-      "MOM_regridding.F90, coord_zlike.F90, PCM_functions.F90 and PLM_functions.F90 (PLM_max_cells).")
-  if (coordinateMode(coord_mode) /= REGRIDDING_ZSTAR) call MOM_error(FATAL, &
-      "ALE_init: GPU builds only support REGRIDDING_COORDINATE_MODE = ZSTAR.")
-  if (((uppercase(trim(string)) /= "PCM") .and. (uppercase(trim(string)) /= "PLM")) .or. &
-      ((uppercase(trim(vel_string)) /= "PCM") .and. (uppercase(trim(vel_string)) /= "PLM"))) &
-    call MOM_error(FATAL, "ALE_init: GPU builds only support PCM or PLM for REMAPPING_SCHEME "//&
-                          "and VELOCITY_REMAPPING_SCHEME.")
-  if (.not.om4_remap_via_sub_cells) call MOM_error(FATAL, &
-      "ALE_init: GPU builds require REMAPPING_USE_OM4_SUBCELLS = True.")
-  if (check_reconstruction .or. check_remapping) call MOM_error(FATAL, &
-      "ALE_init: GPU builds do not support FATAL_CHECK_RECONSTRUCTIONS or FATAL_CHECK_REMAPPING.")
+      "GV%ke <= fixed_col_extent; increase fixed_col_extent in MOM_ALE.F90 and MOM_regridding.F90.")
   if (.not.(GV%Boussinesq .or. GV%semi_Boussinesq)) call MOM_error(FATAL, &
       "ALE_init: GPU builds do not support ALE in non-Boussinesq mode.")
   if (nOBC_segments > 0) call MOM_error(FATAL, &
@@ -426,8 +408,26 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
   ! Keep a record of values for subsequent queries
   CS%nk = GV%ke
 
+  call ALE_check_GPU_support(CS)
+
   if (CS%show_call_tree) call callTree_leave("ALE_init()")
 end subroutine ALE_init
+
+!> Stops with a fatal error in GPU builds if the regridding or remapping settings need code that
+!! only runs on the host.
+subroutine ALE_check_GPU_support(CS)
+  type(ALE_CS), intent(in) :: CS !< Module control structure
+#ifdef __NVCOMPILER_OPENMP_GPU
+  character(len=120) :: reason ! The first unsupported setting
+
+  if (.not.regridding_block_supported(CS%regridCS, reason)) call MOM_error(FATAL, &
+    "MOM_ALE, ALE_check_GPU_support: GPU builds cannot regrid with these settings: "//trim(reason))
+  if (.not.remapping_block_supported(CS%remapCS, reason)) call MOM_error(FATAL, &
+    "MOM_ALE, ALE_check_GPU_support: GPU builds cannot remap tracers with these settings: "//trim(reason))
+  if (.not.remapping_block_supported(CS%vel_remapCS, reason)) call MOM_error(FATAL, &
+    "MOM_ALE, ALE_check_GPU_support: GPU builds cannot remap velocities with these settings: "//trim(reason))
+#endif
+end subroutine ALE_check_GPU_support
 
 !> Sets the boundary extrapolation set for the remapping type.
 subroutine ALE_set_extrap_boundaries( param_file, CS)
@@ -439,6 +439,7 @@ subroutine ALE_set_extrap_boundaries( param_file, CS)
                  "If true, values at the interfaces of boundary cells are "//&
                  "extrapolated instead of piecewise constant", default=.false.)
   call remapping_set_param(CS%remapCS, boundary_extrapolation=remap_boundary_extrap)
+  call ALE_check_GPU_support(CS)
 end subroutine ALE_set_extrap_boundaries
 
 !> Sets the remapping algorithm to that of OM4
