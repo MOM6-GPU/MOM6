@@ -1454,7 +1454,7 @@ subroutine remap_dyn_split_RK2_aux_vars(G, GV, CS, h_old_u, h_old_v, h_new_u, h_
 
   if (.not.CS%remap_aux) return
 
-  ! The thicknesses and the auxiliary variables are current on the device, where they are remapped.
+  ! These are remapped on the device, where they are kept.
   if (CS%store_CAu) then
     call ALE_remap_velocities(ALE_CSp, G, GV, h_old_u, h_old_v, h_new_u, h_new_v, CS%u_av, CS%v_av)
     call create_group_pass(pass_aux, CS%u_av, CS%v_av, G%Domain)
