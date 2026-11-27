@@ -1,6 +1,7 @@
 ! This file is part of MOM6, the Modular Ocean Model version 6.
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
+#include "do_concurrent_compat.h"
 
 !> Piecewise linear reconstruction functions
 module PLM_functions
@@ -8,24 +9,12 @@ module PLM_functions
 implicit none ; private
 
 public PLM_boundary_extrapolation
-public PLM_reconstruction_columns
 public PLM_extrapolate_slope
 public PLM_monotonized_slope
 public PLM_reconstruction
+public PLM_reconstruction_block
 public PLM_slope_wa
 public PLM_slope_cw
-public PLM_max_cells
-
-!> The largest number of cells in a column that PLM_reconstruction can handle on GPU builds, where its
-!! work arrays have this fixed declared extent because automatic arrays with a runtime size would be
-!! allocated on the device heap.  Callers of PLM_reconstruction check their columns against it.
-integer, parameter :: PLM_max_cells = 128
-
-#ifdef __NVCOMPILER_OPENMP_GPU
-#define WSZK_(n)  PLM_max_cells
-#else
-#define WSZK_(n)  n
-#endif
 
 contains
 
@@ -200,14 +189,13 @@ end function PLM_extrapolate_slope
 !!
 !! It is assumed that the size of the array 'u' is equal to the number of cells
 !! defining 'grid' and 'ppoly'. No consistency check is performed here.
-pure subroutine PLM_reconstruction( N, h, u, edge_values, ppoly_coef, h_neglect )
-  !$omp declare target
+subroutine PLM_reconstruction( N, h, u, edge_values, ppoly_coef, h_neglect )
   integer,              intent(in)    :: N !< Number of cells
-  real, dimension(N),   intent(in)    :: h !< cell widths (size N) [H]
-  real, dimension(N),   intent(in)    :: u !< cell averages (size N) in arbitrary units [A]
-  real, dimension(N,2), intent(inout) :: edge_values !< edge values of piecewise polynomials,
+  real, dimension(:),   intent(in)    :: h !< cell widths (size N) [H]
+  real, dimension(:),   intent(in)    :: u !< cell averages (size N) in arbitrary units [A]
+  real, dimension(:,:), intent(inout) :: edge_values !< edge values of piecewise polynomials,
                                            !! with the same units as u [A].
-  real, dimension(N,2), intent(inout) :: ppoly_coef !< coefficients of piecewise polynomials, mainly
+  real, dimension(:,:), intent(inout) :: ppoly_coef !< coefficients of piecewise polynomials, mainly
                                            !! with the same units as u [A].
   real,                 intent(in)    :: h_neglect !< A negligibly small width for
                                            !! the purpose of cell reconstructions
@@ -220,8 +208,8 @@ pure subroutine PLM_reconstruction( N, h, u, edge_values, ppoly_coef, h_neglect 
   real          :: e_r         ! The edge value in the neighboring cell [A]
   real          :: edge        ! The projected edge value in the cell [A]
   real          :: almost_one  ! A value that is slightly smaller than 1 [nondim]
-  real, dimension(WSZK_(N)) :: slp  ! The first guess at the normalized tracer slopes [A]
-  real, dimension(WSZK_(N)) :: mslp ! The monotonized normalized tracer slopes [A]
+  real, dimension(N) :: slp    ! The first guess at the normalized tracer slopes [A]
+  real, dimension(N) :: mslp   ! The monotonized normalized tracer slopes [A]
 
   almost_one = 1. - epsilon(slope)
 
@@ -270,6 +258,88 @@ pure subroutine PLM_reconstruction( N, h, u, edge_values, ppoly_coef, h_neglect 
 
 end subroutine PLM_reconstruction
 
+!> Reconstruction by linear polynomials within each cell of a block of columns, as in
+!! PLM_reconstruction, with the cells in the last array index.
+subroutine PLM_reconstruction_block(nib, njb, iie, jje, N, do_ij, h, u, edge_values, ppoly_coef, &
+                                    slp, mslp, h_neglect)
+  integer, intent(in) :: nib  !< The first dimension of the block arrays
+  integer, intent(in) :: njb  !< The second dimension of the block arrays
+  integer, intent(in) :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in) :: jje  !< The number of columns of this block in the second dimension
+  integer, intent(in) :: N    !< Number of cells
+  logical, dimension(nib,njb),     intent(in)    :: do_ij  !< True for the columns to reconstruct
+  real,    dimension(nib,njb,N),   intent(in)    :: h    !< cell widths [H]
+  real,    dimension(nib,njb,N),   intent(in)    :: u    !< cell averages in arbitrary units [A]
+  real,    dimension(nib,njb,N,2), intent(inout) :: edge_values !< edge values of piecewise polynomials,
+                                                         !! with the same units as u [A].
+  real,    dimension(nib,njb,N,2), intent(inout) :: ppoly_coef  !< coefficients of piecewise polynomials,
+                                                         !! mainly with the same units as u [A].
+  real,    dimension(nib,njb,N),   intent(inout) :: slp  !< Work array for the first guess at the
+                                                         !! normalized slopes [A]
+  real,    dimension(nib,njb,N),   intent(inout) :: mslp !< Work array for the monotonized
+                                                         !! normalized slopes [A]
+  real,                            intent(in)    :: h_neglect !< A negligibly small width for
+                                                         !! the purpose of cell reconstructions
+                                                         !! in the same units as h [H]
+
+  ! Local variables
+  real          :: u_l, u_r    ! left and right cell averages [A]
+  real          :: slope       ! retained PLM slope for a normalized cell width [A]
+  real          :: e_r         ! The edge value in the neighboring cell [A]
+  real          :: edge        ! The projected edge value in the cell [A]
+  real          :: almost_one  ! A value that is slightly smaller than 1 [nondim]
+  integer       :: ii, jj, k
+
+  almost_one = 1. - epsilon(slope)
+
+  ! The interior loops are skipped when they are empty because nvfortran's implicit copies of their
+  ! k-1:k+1 array sections then fail.
+  if (N > 2) then ; do concurrent (k=2:N-1, jj=1:jje, ii=1:iie, do_ij(ii,jj))
+    slp(ii,jj,k) = PLM_slope_wa(h(ii,jj,k-1), h(ii,jj,k), h(ii,jj,k+1), h_neglect, &
+                                u(ii,jj,k-1), u(ii,jj,k), u(ii,jj,k+1))
+  enddo ; endif
+
+  ! Boundary cells use PCM.
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+    slp(ii,jj,1) = 0. ; slp(ii,jj,N) = 0.
+    mslp(ii,jj,1) = 0. ; mslp(ii,jj,N) = 0.
+    edge_values(ii,jj,1,1) = u(ii,jj,1)
+    edge_values(ii,jj,1,2) = u(ii,jj,1)
+    ppoly_coef(ii,jj,1,1) = u(ii,jj,1)
+    ppoly_coef(ii,jj,1,2) = 0.
+    edge_values(ii,jj,N,1) = u(ii,jj,N)
+    edge_values(ii,jj,N,2) = u(ii,jj,N)
+    ppoly_coef(ii,jj,N,1) = u(ii,jj,N)
+    ppoly_coef(ii,jj,N,2) = 0.
+  enddo
+
+  if (N > 2) then ; do concurrent (k=2:N-1, jj=1:jje, ii=1:iie, do_ij(ii,jj))
+    mslp(ii,jj,k) = PLM_monotonized_slope( u(ii,jj,k-1), u(ii,jj,k), u(ii,jj,k+1), &
+                                           slp(ii,jj,k-1), slp(ii,jj,k), slp(ii,jj,k+1) )
+  enddo ; endif
+
+  if (N > 2) then
+    do concurrent (k=2:N-1, jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(slope, u_l, u_r, edge, e_r))
+      slope = mslp(ii,jj,k)
+      u_l = u(ii,jj,k) - 0.5 * slope ! Left edge value of cell k
+      u_r = u(ii,jj,k) + 0.5 * slope ! Right edge value of cell k
+
+      edge_values(ii,jj,k,1) = u_l
+      edge_values(ii,jj,k,2) = u_r
+      ppoly_coef(ii,jj,k,1) = u_l
+      ppoly_coef(ii,jj,k,2) = ( u_r - u_l )
+      ! Check to see if this evaluation of the polynomial at x=1 would be
+      ! monotonic w.r.t. the next cell's edge value. If not, scale back!
+      edge = ppoly_coef(ii,jj,k,2) + ppoly_coef(ii,jj,k,1)
+      e_r = u(ii,jj,k+1) - 0.5 * sign( mslp(ii,jj,k+1), slp(ii,jj,k+1) )
+      if ( (edge-u(ii,jj,k))*(e_r-edge)<0.) then
+        ppoly_coef(ii,jj,k,2) = ppoly_coef(ii,jj,k,2) * almost_one
+      endif
+    enddo
+  endif
+
+end subroutine PLM_reconstruction_block
+
 
 !> Reconstruction by linear polynomials within boundary cells
 !!
@@ -280,14 +350,13 @@ end subroutine PLM_reconstruction
 !!
 !! It is assumed that the size of the array 'u' is equal to the number of cells
 !! defining 'grid' and 'ppoly'. No consistency check is performed here.
-pure subroutine PLM_boundary_extrapolation( N, h, u, edge_values, ppoly_coef, h_neglect )
-  !$omp declare target
+subroutine PLM_boundary_extrapolation( N, h, u, edge_values, ppoly_coef, h_neglect )
   integer,              intent(in)    :: N !< Number of cells
-  real, dimension(N),   intent(in)    :: h !< cell widths (size N) [H]
-  real, dimension(N),   intent(in)    :: u !< cell averages (size N) in arbitrary units [A]
-  real, dimension(N,2), intent(inout) :: edge_values !< edge values of piecewise polynomials,
+  real, dimension(:),   intent(in)    :: h !< cell widths (size N) [H]
+  real, dimension(:),   intent(in)    :: u !< cell averages (size N) in arbitrary units [A]
+  real, dimension(:,:), intent(inout) :: edge_values !< edge values of piecewise polynomials,
                                            !! with the same units as u [A].
-  real, dimension(N,2), intent(inout) :: ppoly_coef !< coefficients of piecewise polynomials, mainly
+  real, dimension(:,:), intent(inout) :: ppoly_coef !< coefficients of piecewise polynomials, mainly
                                            !! with the same units as u [A].
   real,                 intent(in)    :: h_neglect !< A negligibly small width for
                                            !! the purpose of cell reconstructions
@@ -314,78 +383,6 @@ pure subroutine PLM_boundary_extrapolation( N, h, u, edge_values, ppoly_coef, h_
   ppoly_coef(N,2) = edge_values(N,2) - edge_values(N,1)
 
 end subroutine PLM_boundary_extrapolation
-
-!> Reconstruction by linear polynomials in a block of columns, each with N cells, using
-!! PLM_reconstruction and, if boundary_extrapolation is true, PLM_boundary_extrapolation.
-!! The block arrays have the column index last, so that neighboring columns are adjacent in memory.
-!! The input and output arrays must be current on the device.
-subroutine PLM_reconstruction_columns( N, nib, njb, iie, jje, active, h, u, edge_values, ppoly_coef, h_neglect, &
-                                       boundary_extrapolation )
-  integer, intent(in) :: N   !< Number of cells in each column
-  integer, intent(in) :: nib !< The i-size of the block arrays
-  integer, intent(in) :: njb !< The j-size of the block arrays
-  integer, intent(in) :: iie !< The number of valid columns in the i-direction
-  integer, intent(in) :: jje !< The number of valid columns in the j-direction
-  logical, dimension(nib,njb),  intent(in)    :: active !< True for the columns to reconstruct
-  real, dimension(nib,njb,N),   intent(in)    :: h !< cell widths [H]
-  real, dimension(nib,njb,N),   intent(in)    :: u !< cell averages in arbitrary units [A]
-  real, dimension(nib,njb,N,2), intent(inout) :: edge_values !< edge values of piecewise polynomials,
-                                           !! with the same units as u [A].
-  real, dimension(nib,njb,N,2), intent(inout) :: ppoly_coef !< coefficients of piecewise polynomials, mainly
-                                           !! with the same units as u [A].
-  real,                 intent(in)    :: h_neglect !< A negligibly small width for
-                                           !! the purpose of cell reconstructions
-                                           !! in the same units as h [H]
-  logical,              intent(in)    :: boundary_extrapolation !< If true, extrapolate in the boundary cells
-  ! Local variables
-  integer :: ii, jj
-
-  do concurrent (jj=1:jje, ii=1:iie, active(ii,jj))
-    call PLM_block_column( N, nib, njb, ii, jj, h, u, edge_values, ppoly_coef, h_neglect, boundary_extrapolation )
-  enddo
-
-end subroutine PLM_reconstruction_columns
-
-!> Applies PLM_reconstruction and, if boundary_extrapolation is true, PLM_boundary_extrapolation to
-!! the column (ii,jj) of the block arrays used by PLM_reconstruction_columns, using contiguous copies
-!! of the column.
-pure subroutine PLM_block_column( N, nib, njb, ii, jj, h, u, edge_values, ppoly_coef, h_neglect, &
-                                  boundary_extrapolation )
-  !$omp declare target
-  integer, intent(in) :: N   !< Number of cells in each column
-  integer, intent(in) :: nib !< The i-size of the block arrays
-  integer, intent(in) :: njb !< The j-size of the block arrays
-  integer, value      :: ii  !< The block-local i index of the column
-  integer, value      :: jj  !< The block-local j index of the column
-  real, dimension(nib,njb,N),   intent(in)    :: h !< cell widths [H]
-  real, dimension(nib,njb,N),   intent(in)    :: u !< cell averages in arbitrary units [A]
-  real, dimension(nib,njb,N,2), intent(inout) :: edge_values !< edge values of piecewise polynomials,
-                                           !! with the same units as u [A].
-  real, dimension(nib,njb,N,2), intent(inout) :: ppoly_coef !< coefficients of piecewise polynomials, mainly
-                                           !! with the same units as u [A].
-  real,                 intent(in)    :: h_neglect !< A negligibly small width for
-                                           !! the purpose of cell reconstructions
-                                           !! in the same units as h [H]
-  logical,              intent(in)    :: boundary_extrapolation !< If true, extrapolate in the boundary cells
-  ! Local variables
-  ! These have a fixed size on GPU builds; see the note on PLM_max_cells.  The (N,2) arrays of
-  ! PLM_reconstruction are stored contiguously in the first 2*N elements of E_col and coef_col.
-  real :: h_col(WSZK_(N))      ! A contiguous copy of the column of h [H]
-  real :: u_col(WSZK_(N))      ! A contiguous copy of the column of u [A]
-  real :: E_col(2*WSZK_(N))    ! The edge values of the column [A]
-  real :: coef_col(2*WSZK_(N)) ! The polynomial coefficients of the column [A]
-  integer :: k
-
-  do k=1,N ; h_col(k) = h(ii,jj,k) ; u_col(k) = u(ii,jj,k) ; enddo
-  call PLM_reconstruction( N, h_col, u_col, E_col, coef_col, h_neglect )
-  if (boundary_extrapolation) &
-    call PLM_boundary_extrapolation( N, h_col, u_col, E_col, coef_col, h_neglect )
-  do k=1,N
-    edge_values(ii,jj,k,1) = E_col(k) ; edge_values(ii,jj,k,2) = E_col(N+k)
-    ppoly_coef(ii,jj,k,1) = coef_col(k) ; ppoly_coef(ii,jj,k,2) = coef_col(N+k)
-  enddo
-
-end subroutine PLM_block_column
 
 !> \namespace plm_functions
 !!
