@@ -38,7 +38,7 @@ use MOM_regridding,       only : regriddingDefaultMinThickness
 use MOM_regridding,       only : regridding_CS, set_regrid_params, write_regrid_file
 use MOM_regridding,       only : getCoordinateInterfaces
 use MOM_regridding,       only : getCoordinateUnits, getCoordinateShortName
-use MOM_regridding,       only : getStaticThickness, regridding_block_supported
+use MOM_regridding,       only : getStaticThickness
 use MOM_remapping,        only : initialize_remapping, end_remapping, remapping_block_supported
 use MOM_remapping,        only : remapping_core_h, remapping_core_w
 use MOM_remapping,        only : remapping_core_h_block, intersect_src_tgt_grids_block
@@ -396,22 +396,8 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
   ! Keep a record of values for subsequent queries
   CS%nk = GV%ke
 
-  call ALE_check_GPU_support(CS)
-
   if (CS%show_call_tree) call callTree_leave("ALE_init()")
 end subroutine ALE_init
-
-!> Stops with a fatal error in GPU builds if the regridding settings need code that only runs on
-!! the host.
-subroutine ALE_check_GPU_support(CS)
-  type(ALE_CS), intent(in) :: CS !< Module control structure
-#ifdef __NVCOMPILER_OPENMP_GPU
-  character(len=120) :: reason ! The first unsupported setting
-
-  if (.not.regridding_block_supported(CS%regridCS, reason)) call MOM_error(FATAL, &
-    "MOM_ALE, ALE_check_GPU_support: GPU builds cannot regrid with these settings: "//trim(reason))
-#endif
-end subroutine ALE_check_GPU_support
 
 !> Sets the boundary extrapolation set for the remapping type.
 subroutine ALE_set_extrap_boundaries( param_file, CS)
@@ -423,7 +409,6 @@ subroutine ALE_set_extrap_boundaries( param_file, CS)
                  "If true, values at the interfaces of boundary cells are "//&
                  "extrapolated instead of piecewise constant", default=.false.)
   call remapping_set_param(CS%remapCS, boundary_extrapolation=remap_boundary_extrap)
-  call ALE_check_GPU_support(CS)
 end subroutine ALE_set_extrap_boundaries
 
 !> Sets the remapping algorithm to that of OM4
