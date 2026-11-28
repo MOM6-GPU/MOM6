@@ -30,7 +30,7 @@ use regrid_consts, only : REGRIDDING_ARBITRARY, REGRIDDING_SIGMA_SHELF_ZSTAR
 use regrid_consts, only : REGRIDDING_HYCOM1, REGRIDDING_HYBGEN, REGRIDDING_ADAPTIVE
 use regrid_interp, only : interp_CS_type
 use regrid_interp, only : set_interp_scheme, set_interp_extrap, set_interp_answer_date
-use regrid_interp, only : build_and_interpolate_grid, build_and_interpolate_grid_block
+use regrid_interp, only : build_and_interpolate_grid, build_and_interpolate_grid_block, interp_block_supported
 
 use coord_zlike,  only : zlike_CS
 use coord_zlike,  only : init_coord_zlike, set_zlike_params, build_zstar_column, end_coord_zlike
@@ -1309,11 +1309,14 @@ subroutine regridding_main( remapCS, CS, G, GV, US, h, tv, h_new, dzInterface, &
   !$omp target exit data map(release: tv%SpV_avg, tv) if (allocated(tv%SpV_avg))
   !$omp target exit data map(release: tot_h, tot_dz)
 
-  ! The block routines only support the ZSTAR coordinate without an ice shelf.
-  ! TODO: Once they handle an ice shelf, drop the frac_shelf_h test and pass frac_shelf_h to
-  ! regridding_main_block.
-  if ((CS%regridding_scheme == REGRIDDING_ZSTAR) .and. .not.present(frac_shelf_h)) then
-    call regridding_main_block(CS, G, GV, h, nom_depth_H, h_new, dzInterface, Z_to_H)
+  ! The block routines only support the ZSTAR coordinate without an ice shelf, and the RHO coordinate
+  ! with the interpolation schemes that the block routines support.  The ice shelf does not change
+  ! the RHO coordinate.
+  ! TODO: Once the ZSTAR block routines handle an ice shelf, drop the frac_shelf_h test and pass
+  ! frac_shelf_h to regridding_main_block.
+  if (((CS%regridding_scheme == REGRIDDING_ZSTAR) .and. .not.present(frac_shelf_h)) .or. &
+      ((CS%regridding_scheme == REGRIDDING_RHO) .and. interp_block_supported(CS%interp_CS))) then
+    call regridding_main_block(CS, G, GV, h, tv, nom_depth_H, h_new, dzInterface, Z_to_H)
     !$omp target exit data map(release: h, nom_depth_H)
     return
   endif
@@ -1380,14 +1383,15 @@ subroutine regridding_main( remapCS, CS, G, GV, US, h, tv, h_new, dzInterface, &
 
 end subroutine regridding_main
 
-!> Builds a new ZSTAR grid and the change in interface positions with the block routines, as in the
-!! ZSTAR branch of regridding_main without an ice shelf.
-subroutine regridding_main_block(CS, G, GV, h, nom_depth_H, h_new, dzInterface, Z_to_H)
+!> Builds a new ZSTAR or RHO grid and the change in interface positions with the block routines, as in
+!! the RHO branch and the ZSTAR branch without an ice shelf of regridding_main.
+subroutine regridding_main_block(CS, G, GV, h, tv, nom_depth_H, h_new, dzInterface, Z_to_H)
   type(regridding_CS),                        intent(in)    :: CS     !< Regridding control structure
   type(ocean_grid_type),                      intent(in)    :: G      !< Ocean grid structure
   type(verticalGrid_type),                    intent(in)    :: GV     !< Ocean vertical grid structure
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)),  intent(in)    :: h      !< Current 3D grid obtained after
                                                                       !! the last time step [H ~> m or kg m-2]
+  type(thermo_var_ptrs),                      intent(in)    :: tv     !< Thermodynamical variables (T, S, ...)
   real, dimension(SZI_(G),SZJ_(G)),           intent(in)    :: nom_depth_H !< The nominal ocean depth at each
                                                                       !! point in thickness units [H ~> m or kg m-2]
   real, dimension(SZI_(G),SZJ_(G),CS%nk),     intent(inout) :: h_new  !< New 3D grid consistent with target
@@ -1407,8 +1411,12 @@ subroutine regridding_main_block(CS, G, GV, h, nom_depth_H, h_new, dzInterface, 
 
   nii = CS%niblock ; if (nii == 0) nii = G%iec - G%isc + 3
   njj = CS%njblock ; if (njj == 0) njj = G%jec - G%jsc + 3
-  ! TODO: An ice shelf needs frac_shelf_h as an optional argument here, passed on to build_zstar_grid_block.
-  call build_zstar_grid_block(CS, G, GV, h, nom_depth_H, dzInterface, nii, njj, zScale=Z_to_H)
+  if (CS%regridding_scheme == REGRIDDING_RHO) then
+    call build_rho_grid_block(CS, G, GV, h, nom_depth_H, tv%T, tv%S, tv%eqn_of_state, dzInterface, nii, njj)
+  else
+    ! TODO: An ice shelf needs frac_shelf_h as an optional argument here, passed on to build_zstar_grid_block.
+    call build_zstar_grid_block(CS, G, GV, h, nom_depth_H, dzInterface, nii, njj, zScale=Z_to_H)
+  endif
 
   ! This is calc_h_new_by_dz.
   nk_new = CS%nk ; nz = GV%ke
@@ -2349,6 +2357,144 @@ subroutine build_rho_grid( G, GV, US, h, nom_depth_H, tv, dzInterface, remapCS, 
   enddo  ! end loop on j
 
 end subroutine build_rho_grid
+
+!> Build a rho coordinate grid in blocks of columns, as in build_rho_grid.
+subroutine build_rho_grid_block(CS, G, GV, h, nom_depth_H, T, S, eqn_of_state, dzInterface, nii, njj)
+  type(regridding_CS),                       intent(in)    :: CS !< Regridding control structure
+  type(ocean_grid_type),                     intent(in)    :: G  !< Ocean grid structure
+  type(verticalGrid_type),                   intent(in)    :: GV !< Ocean vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)    :: h  !< Layer thicknesses [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G)),          intent(in)    :: nom_depth_H !< The bathymetric depth of this column
+                                                                 !! relative to mean sea level or another locally
+                                                                 !! valid reference height, converted to thickness
+                                                                 !! units [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)    :: T  !< Temperatures [C ~> degC]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)    :: S  !< Salinities [S ~> ppt]
+  type(EOS_type),                            intent(in)    :: eqn_of_state !< Equation of state structure
+  real, dimension(SZI_(G),SZJ_(G),CS%nk+1),  intent(inout) :: dzInterface !< The change in interface depth
+                                                                 !! [H ~> m or kg m-2]
+  integer,                                   intent(in)    :: nii !< The i block size
+  integer,                                   intent(in)    :: njj !< The j block size
+  ! Local variables
+  real, dimension(nii,njj,SZK_(GV)) :: h_b  ! Layer thicknesses in the block [H ~> m or kg m-2]
+  real, dimension(nii,njj,SZK_(GV)) :: T_b  ! Temperatures in the block [C ~> degC]
+  real, dimension(nii,njj,SZK_(GV)) :: S_b  ! Salinities in the block [S ~> ppt]
+  real, dimension(nii,njj,SZK_(GV)+1) :: zOld ! Previous coordinate interface heights [H ~> m or kg m-2]
+  real, dimension(nii,njj,CS%nk+1) :: zNew  ! New coordinate interface heights [H ~> m or kg m-2]
+  real, dimension(nii,njj,CS%nk+1) :: dz_b  ! The change in interface depth in the block [H ~> m or kg m-2]
+  real, dimension(nii,njj) :: nominalDepth  ! The depths of the columns [H ~> m or kg m-2]
+  real, dimension(nii,njj) :: totalThickness ! The total thicknesses of the columns [H ~> m or kg m-2]
+  logical, dimension(nii,njj) :: do_ij      ! True for the ocean columns of the block
+  real :: h_neglect, h_neglect_edge ! Negligible thicknesses [H ~> m or kg m-2]
+  logical :: bad, not_found  ! Error flags from the block routines
+  logical :: filter_motion   ! If true, filter the grid motion
+  logical :: nom_depth_ref   ! If true, reference the columns to the nominal depth
+  integer :: i, j, k, nz, nk_new, is, ie, js, je, isb, ieb, jsb, jeb, iie, jje, ii, jj
+
+  h_neglect = set_h_neglect(GV, CS%remap_answer_date, h_neglect_edge)
+  nz = GV%ke ; nk_new = CS%nk
+  is = G%isc-1 ; ie = G%iec+1 ; js = G%jsc-1 ; je = G%jec+1
+  filter_motion = CS%use_depth_based_time_filter .or. (CS%old_grid_weight > 0.)
+  nom_depth_ref = GV%Boussinesq .or. GV%semi_Boussinesq
+
+  if (.not.CS%target_density_set) call MOM_error(FATAL, "build_rho_grid: "//&
+        "Target densities must be set before build_rho_grid is called.")
+
+  !$omp target enter data map(alloc: h_b, T_b, S_b, zOld, zNew, dz_b, nominalDepth, totalThickness, do_ij)
+
+  do jsb=js,je,njj ; do isb=is,ie,nii
+    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    iie = ieb - isb + 1 ; jje = jeb - jsb + 1
+
+    do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      do_ij(ii,jj) = .not.(G%mask2dT(i,j)==0.)
+      totalThickness(ii,jj) = 0.0
+    enddo
+    do concurrent (k=1:nk_new+1, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      if (do_ij(ii,jj)) then
+        dz_b(ii,jj,k) = dzInterface(i,j,k)
+      else
+        dzInterface(i,j,k) = 0.
+      endif
+    enddo
+    ! The densities are found for all of the columns in the block, so all of T and S are copied.
+    do concurrent (k=1:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      h_b(ii,jj,k) = h(i,j,k)
+      T_b(ii,jj,k) = T(i,j,k)
+      S_b(ii,jj,k) = S(i,j,k)
+    enddo
+
+    ! Determine total water column thickness
+    do concurrent (jj=1:jje)
+      do k = 1,nz
+        do concurrent (ii=1:iie, do_ij(ii,jj))
+          totalThickness(ii,jj) = totalThickness(ii,jj) + h_b(ii,jj,k)
+        enddo
+      enddo
+    enddo
+
+    ! In rho coordinates, the bathymetric depth is only used as an arbitrary offset that
+    ! cancels out when determining coordinate motion, so referencing the column postions to
+    ! the surface is perfectly acceptable, but for preservation of previous answers the
+    ! referencing is done relative to the bottom when in Boussinesq or semi-Boussinesq mode.
+    do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      if (nom_depth_ref) then
+        nominalDepth(ii,jj) = nom_depth_H(i,j)
+      else
+        nominalDepth(ii,jj) = totalThickness(ii,jj)
+      endif
+    enddo
+
+    call build_rho_block(CS%rho_CS, nii, njj, iie, jje, do_ij, nz, nominalDepth, h_b, T_b, S_b, eqn_of_state, &
+                         zNew, h_neglect, h_neglect_edge, not_found)
+    if (not_found) call MOM_error(FATAL, "build_rho_grid: Could not find a target coordinate in "//&
+        "get_polynomial_coordinate.  This is caused by an inconsistent interpolant (perhaps not "//&
+        "monotonically increasing).")
+
+    if (CS%integrate_downward_for_e) then
+      do concurrent (jj=1:jje)
+        do concurrent (ii=1:iie, do_ij(ii,jj))
+          zOld(ii,jj,1) = 0.
+        enddo
+        do k = 1,nz
+          do concurrent (ii=1:iie, do_ij(ii,jj))
+            zOld(ii,jj,k+1) = zOld(ii,jj,k) - h_b(ii,jj,k)
+          enddo
+        enddo
+      enddo
+    else
+      ! The rest of the model defines grids integrating up from the bottom
+      do concurrent (jj=1:jje)
+        do concurrent (ii=1:iie, do_ij(ii,jj))
+          zOld(ii,jj,nz+1) = - nominalDepth(ii,jj)
+        enddo
+        do k = nz,1,-1
+          do concurrent (ii=1:iie, do_ij(ii,jj))
+            zOld(ii,jj,k) = zOld(ii,jj,k+1) + h_b(ii,jj,k)
+          enddo
+        enddo
+      enddo
+    endif
+
+    ! Calculate the final change in grid position after blending new and old grids
+    if (filter_motion) then
+      call filtered_grid_motion_block(CS, nii, njj, iie, jje, do_ij, nz, zOld, zNew, dz_b, bad)
+      if (bad) call MOM_error(FATAL, "filtered_grid_motion: z_old and z_new use different sign conventions.")
+    endif
+
+    do concurrent (k=1:nk_new+1, jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      dzInterface(i,j,k) = dz_b(ii,jj,k)
+    enddo
+  enddo ; enddo
+
+  !$omp target exit data map(release: h_b, T_b, S_b, zOld, zNew, dz_b, nominalDepth, totalThickness, do_ij)
+
+end subroutine build_rho_grid_block
 
 !> Builds a simple HyCOM-like grid with the deepest location of potential
 !! density interpolated from the column profile and a clipping of depth for
