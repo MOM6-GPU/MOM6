@@ -17,7 +17,7 @@ use MOM_io,            only : verify_variable_units, slasher
 use MOM_unit_scaling,  only : unit_scale_type
 use MOM_variables,     only : ocean_grid_type, thermo_var_ptrs
 use MOM_verticalGrid,  only : verticalGrid_type
-use MOM_EOS,           only : EOS_type, calculate_density
+use MOM_EOS,           only : EOS_type, calculate_density, EOS_manual_init, EOS_ROQUET_RHO
 use MOM_domains,       only : max_across_PEs, pass_var
 use MOM_string_functions, only : uppercase, extractWord, extract_integer, extract_real
 
@@ -39,7 +39,7 @@ use numerical_testing_type, only : testing
 use coord_sigma,  only : sigma_CS
 use coord_sigma,  only : init_coord_sigma, set_sigma_params, build_sigma_column, end_coord_sigma
 use coord_rho,    only : init_coord_rho, rho_CS, set_rho_params, build_rho_column, end_coord_rho
-use coord_rho,    only : old_inflate_layers_1d
+use coord_rho,    only : old_inflate_layers_1d, build_rho_block
 use coord_hycom,  only : hycom_CS
 use coord_hycom,  only : init_coord_hycom, set_hycom_params, build_hycom1_column, end_coord_hycom
 use coord_hycom,  only : init_3d_coord_hycom
@@ -3521,6 +3521,10 @@ logical function regridding_unit_tests(verbose)
   call test_interp_grid_block(test, 'P1M_H2', 9, 9, 1000, 99991231)
   call test_interp_grid_block(test, 'P1M_H2', 9, 6, 1000, 20181231)
   call test_interp_grid_block(test, 'P1M_H2', 6, 12, 1000, 99991231)
+  call test_rho_block(test, 9, 9, 300, 0.0, .false.)
+  call test_rho_block(test, 9, 9, 300, 0.05, .false.)
+  call test_rho_block(test, 9, 9, 300, 0.05, .true.)
+  call test_rho_block(test, 9, 10, 300, 0.05, .false.)
 
   regridding_unit_tests = test%summarize('regridding_unit_tests')
 
@@ -3651,6 +3655,74 @@ subroutine test_interp_grid_block(test, scheme, nk, n1, niter, answer_date)
   call test%test(error, trim(label))
 
 end subroutine test_interp_grid_block
+
+!> Test that build_rho_block agrees bitwise with build_rho_column on random columns
+subroutine test_rho_block(test, nz, nk, niter, min_thickness, integrate_downward)
+  type(testing), intent(inout) :: test   !< Unit testing convenience functions
+  integer,       intent(in)    :: nz     !< Number of source layers
+  integer,       intent(in)    :: nk     !< Number of target layers
+  integer,       intent(in)    :: niter  !< Number of randomized blocks to try
+  real,          intent(in)    :: min_thickness !< Minimum layer thickness [H]
+  logical,       intent(in)    :: integrate_downward !< If true, integrate for interface positions downward
+  ! Local variables
+  integer, parameter :: nib = 5, njb = 3 ! Block array sizes; the last i column is not used
+  type(rho_CS), pointer :: rCS => NULL() ! rho coordinate control structure
+  type(interp_CS_type) :: iCS          ! Interpolation control structure
+  type(EOS_type) :: EOS                ! Equation of state
+  real :: h(nib,njb,nz)      ! Layer thicknesses [H]
+  real :: T(nib,njb,nz)      ! Temperatures [C]
+  real :: S(nib,njb,nz)      ! Salinities [S]
+  real :: depth(nib,njb)     ! Column depths [H]
+  real :: rnd(nib,njb,nz)    ! Random numbers [nondim]
+  real :: rnd2(nib,njb)      ! Random numbers [nondim]
+  real :: tgt(nk+1)          ! Target interface densities [R]
+  real :: zI(nib,njb,nk+1)   ! Block interface positions [H]
+  real :: zI1(nk+1)          ! Column interface positions [H]
+  real :: h_neglect          ! A negligible thickness [H]
+  logical :: do_ij(nib,njb)  ! Columns to work on
+  logical :: not_found       ! Error flag from the block routine
+  logical :: error           ! Indicates a difference
+  integer :: iter, ii, jj, k
+  character(len=80) :: label ! Generated label
+
+  call EOS_manual_init(EOS, form_of_EOS=EOS_ROQUET_RHO)
+  call set_interp_scheme(iCS, 'P1M_H2')
+  call set_interp_extrap(iCS, .false.)
+  call set_interp_answer_date(iCS, 99991231)
+  h_neglect = 1.0e-30
+  do k=1,nk+1 ; tgt(k) = 1024.0 + 4.0*real(k-1)/real(nk) ; enddo
+  call init_coord_rho(rCS, nk, 0.0, tgt, iCS)
+  call set_rho_params(rCS, min_thickness=min_thickness, integrate_downward_for_e=integrate_downward)
+
+  error = .false.
+  do iter = 1, niter
+    call random_number(h) ; h(:,:,:) = 100.0 * max(0., h(:,:,:) - 0.3) ! About 30% vanished layers
+    if (mod(iter, 5) == 0) h(1,1,2:nz) = 0.0 ! A column with only one layer
+    ! Mostly stable profiles with some inversions
+    call random_number(rnd)
+    T(:,:,1) = 20.0 + 5.0*rnd(:,:,1)
+    do k=2,nz ; T(:,:,k) = T(:,:,k-1) - 4.0*(rnd(:,:,k) - 0.2) ; enddo
+    call random_number(rnd)
+    S(:,:,:) = 34.0 + 2.0*rnd(:,:,:)
+    call random_number(rnd2) ; depth(:,:) = 500.0 + 500.0*rnd2(:,:)
+    call random_number(rnd2) ; do_ij(:,:) = (rnd2(:,:) > 0.1)
+
+    call build_rho_block(rCS, nib, njb, nib-1, njb, do_ij, nz, depth, h, T, S, EOS, zI, &
+                         h_neglect, h_neglect, not_found)
+    if (not_found) error = .true.
+    do jj=1,njb ; do ii=1,nib-1 ; if (do_ij(ii,jj)) then
+      call build_rho_column(rCS, nz, depth(ii,jj), h(ii,jj,:), T(ii,jj,:), S(ii,jj,:), EOS, zI1, &
+                            h_neglect=h_neglect, h_neglect_edge=h_neglect)
+      if (any(zI(ii,jj,:) /= zI1(:))) error = .true.
+    endif ; enddo ; enddo
+  enddo
+  call end_coord_rho(rCS)
+
+  write(label, '(a,2(a,i0),a,es8.2,a,l1)') 'build_rho_block', ' nz=', nz, ', nk=', nk, &
+                                           ', min_thickness=', min_thickness, ', downward=', integrate_downward
+  call test%test(error, trim(label))
+
+end subroutine test_rho_block
 
 !> Test that filtered_grid_motion_block agrees bitwise with filtered_grid_motion on random columns
 subroutine test_filtered_block(test, nk, niter, old_grid_weight, zs, zd)
