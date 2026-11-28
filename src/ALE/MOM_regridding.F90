@@ -30,6 +30,7 @@ use regrid_consts, only : REGRIDDING_ARBITRARY, REGRIDDING_SIGMA_SHELF_ZSTAR
 use regrid_consts, only : REGRIDDING_HYCOM1, REGRIDDING_HYBGEN, REGRIDDING_ADAPTIVE
 use regrid_interp, only : interp_CS_type
 use regrid_interp, only : set_interp_scheme, set_interp_extrap, set_interp_answer_date
+use regrid_interp, only : build_and_interpolate_grid, build_and_interpolate_grid_block
 
 use coord_zlike,  only : zlike_CS
 use coord_zlike,  only : init_coord_zlike, set_zlike_params, build_zstar_column, end_coord_zlike
@@ -3517,6 +3518,9 @@ logical function regridding_unit_tests(verbose)
   call test_filtered_block(test, 9, 1000, 0.6, 100.0, 100.0)
   call test_adjust_block(test, 9, 1000, 0.01)
   call test_adjust_block(test, 9, 1000, 0.001)
+  call test_interp_grid_block(test, 'P1M_H2', 9, 9, 1000, 99991231)
+  call test_interp_grid_block(test, 'P1M_H2', 9, 6, 1000, 20181231)
+  call test_interp_grid_block(test, 'P1M_H2', 6, 12, 1000, 99991231)
 
   regridding_unit_tests = test%summarize('regridding_unit_tests')
 
@@ -3576,6 +3580,77 @@ subroutine test_zstar_block(test, nk, niter, use_zScale)
   call test%test(error, trim(label))
 
 end subroutine test_zstar_block
+
+!> Test that build_and_interpolate_grid_block agrees bitwise with build_and_interpolate_grid on random
+!! columns with their own numbers of cells
+subroutine test_interp_grid_block(test, scheme, nk, n1, niter, answer_date)
+  type(testing),    intent(inout) :: test   !< Unit testing convenience functions
+  character(len=*), intent(in)    :: scheme !< Name of the interpolation scheme
+  integer,          intent(in)    :: nk     !< Largest number of source cells
+  integer,          intent(in)    :: n1     !< Number of target cells
+  integer,          intent(in)    :: niter  !< Number of randomized blocks to try
+  integer,          intent(in)    :: answer_date !< The vintage of the expressions to use
+  ! Local variables
+  integer, parameter :: nib = 5, njb = 3 ! Block array sizes; the last i column is not used
+  type(interp_CS_type) :: iCS          ! Interpolation control structure
+  real :: h0(nib,njb,nk)     ! Source cell widths [H]
+  real :: x0(nib,njb,nk+1)   ! Source interface positions [H]
+  real :: rho(nib,njb,nk)    ! Source densities [R]
+  real :: rnd(nib,njb,nk)    ! Random numbers [nondim]
+  real :: rnd2(nib,njb)      ! Random numbers [nondim]
+  real :: tgt(n1+1)          ! Target interface densities [R]
+  real :: h1(nib,njb,n1)     ! Block target cell widths [H]
+  real :: x1(nib,njb,n1+1)   ! Block target interface positions [H]
+  real :: h1c(n1)            ! Column target cell widths [H]
+  real :: x1c(n1+1)          ! Column target interface positions [H]
+  real :: h_neglect          ! A negligible thickness [H]
+  integer :: n0(nib,njb)     ! Numbers of source cells
+  integer :: n0max           ! Largest of n0
+  logical :: do_ij(nib,njb)  ! Columns to work on
+  logical :: not_found       ! Error flag from the block routine
+  logical :: error           ! Indicates a difference
+  integer :: iter, ii, jj, k, n
+  character(len=80) :: label ! Generated label
+
+  call set_interp_scheme(iCS, scheme)
+  call set_interp_extrap(iCS, .false.)
+  call set_interp_answer_date(iCS, answer_date)
+  h_neglect = 1.0e-30
+
+  error = .false.
+  do iter = 1, niter
+    call random_number(h0) ; h0(:,:,:) = max(0., h0(:,:,:) - 0.1) ! About 10% vanished cells
+    ! Non-decreasing densities with some repeated values
+    call random_number(rnd)
+    rho(:,:,1) = 1020.0 + rnd(:,:,1)
+    do k=2,nk ; rho(:,:,k) = rho(:,:,k-1) + max(0., rnd(:,:,k) - 0.2) ; enddo
+    call random_number(rnd2) ; n0(:,:) = 2 + int(rnd2(:,:) * (nk - 1)) ; n0(:,:) = min(n0(:,:), nk)
+    call random_number(rnd2) ; do_ij(:,:) = (rnd2(:,:) > 0.1)
+    n0max = maxval(n0(1:nib-1,:), mask=do_ij(1:nib-1,:))
+    x0(:,:,1) = 0.0
+    do k=1,nk ; x0(:,:,k+1) = x0(:,:,k) + h0(:,:,k) ; enddo
+    ! Targets that extend beyond the range of densities, including some that equal source values
+    call random_number(tgt)
+    tgt(:) = 1019.5 + (1.5 + real(nk)) * tgt(:)
+    if (mod(iter, 3) == 0) tgt(2) = rho(1,1,1)
+    do k=2,n1+1 ; tgt(k) = max(tgt(k), tgt(k-1)) ; enddo
+
+    call build_and_interpolate_grid_block(iCS, nib, njb, nib-1, njb, do_ij, nk, n0, n0max, rho, h0, x0, &
+                                          tgt, n1, h1, x1, h_neglect, h_neglect, not_found)
+    if (not_found) error = .true.
+    do jj=1,njb ; do ii=1,nib-1 ; if (do_ij(ii,jj)) then
+      n = n0(ii,jj)
+      call build_and_interpolate_grid(iCS, rho(ii,jj,1:n), n, h0(ii,jj,1:n), x0(ii,jj,1:n+1), tgt, &
+                                      n1, h1c, x1c, h_neglect, h_neglect)
+      if (any(h1(ii,jj,:) /= h1c(:)) .or. any(x1(ii,jj,:) /= x1c(:))) error = .true.
+    endif ; enddo ; enddo
+  enddo
+
+  write(label, '(a,3(a,i0))') 'build_and_interpolate_grid_block '//trim(scheme), ', nk=', nk, &
+                              ', n1=', n1, ', answer_date=', answer_date
+  call test%test(error, trim(label))
+
+end subroutine test_interp_grid_block
 
 !> Test that filtered_grid_motion_block agrees bitwise with filtered_grid_motion on random columns
 subroutine test_filtered_block(test, nk, niter, old_grid_weight, zs, zd)

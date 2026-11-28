@@ -1,6 +1,7 @@
 ! This file is part of MOM6, the Modular Ocean Model version 6.
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
+#include "do_concurrent_compat.h"
 
 !> Edge value estimation for high-order reconstruction
 module regrid_edge_values
@@ -16,7 +17,9 @@ implicit none ; private
 ! The following routines are visible to the outside world
 ! -----------------------------------------------------------------------------
 public bound_edge_values, average_discontinuous_edge_values, check_discontinuous_edge_values
+public bound_edge_values_block, average_discontinuous_edge_values_block
 public edge_values_explicit_h2, edge_values_explicit_h4, edge_values_explicit_h4cw
+public edge_values_explicit_h2_block
 public edge_values_implicit_h4, edge_values_implicit_h6
 public edge_slopes_implicit_h3, edge_slopes_implicit_h5
 
@@ -102,6 +105,76 @@ subroutine bound_edge_values( N, h, u, edge_val, h_neglect, answer_date )
 
 end subroutine bound_edge_values
 
+!> Bound edge values by neighboring cell averages for a block of columns that each have their own
+!! number of cells, as in bound_edge_values.
+subroutine bound_edge_values_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h, u, edge_val, &
+                                   h_neglect, answer_date)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)    :: do_ij(nib,njb)         !< True for the columns to work on
+  integer, intent(in)    :: nk                     !< The third dimension of the block arrays
+  integer, intent(in)    :: n0(nib,njb)            !< The number of cells in each column, at most nk
+  integer, intent(in)    :: n0max                  !< The largest n0 of the columns being worked on
+  real,    intent(in)    :: h(nib,njb,nk)          !< cell widths [H]
+  real,    intent(in)    :: u(nib,njb,nk)          !< cell average properties in arbitrary units [A]
+  real,    intent(inout) :: edge_val(nib,njb,nk,2) !< Potentially modified edge values [A]; the
+                                                   !! fourth index is for the two edges of each cell.
+  real,    intent(in)    :: h_neglect              !< A negligibly small width [H]
+  integer, optional, intent(in) :: answer_date     !< The vintage of the expressions to use
+
+  ! Local variables
+  real    :: sigma_l, sigma_c, sigma_r    ! left, center and right van Leer slopes [A H-1] or [A]
+  real    :: slope_x_h     ! retained PLM slope times  half grid step [A]
+  logical :: use_2018_answers  ! If true use older, less accurate expressions.
+  integer :: ii, jj, k, km1, kp1   ! Loop indices and the values to either side.
+
+  use_2018_answers = .true. ; if (present(answer_date)) use_2018_answers = (answer_date < 20190101)
+
+  do concurrent (k=1:n0max, jj=1:jje, ii=1:iie, do_ij(ii,jj) .and. (k <= n0(ii,jj))) &
+      DO_LOCALITY(local(sigma_l, sigma_c, sigma_r, slope_x_h, km1, kp1))
+    km1 = max(1,k-1) ; kp1 = min(k+1,n0(ii,jj))
+
+    slope_x_h = 0.0
+    if (use_2018_answers) then
+      sigma_l = 2.0 * ( u(ii,jj,k) - u(ii,jj,km1) ) / ( h(ii,jj,k) + h_neglect )
+      sigma_c = 2.0 * ( u(ii,jj,kp1) - u(ii,jj,km1) ) / &
+                ( h(ii,jj,km1) + 2.0*h(ii,jj,k) + h(ii,jj,kp1) + h_neglect )
+      sigma_r = 2.0 * ( u(ii,jj,kp1) - u(ii,jj,k) ) / ( h(ii,jj,k) + h_neglect )
+
+      if ( (sigma_l * sigma_r) > 0.0 ) &
+        slope_x_h = 0.5 * h(ii,jj,k) * sign( min(abs(sigma_l),abs(sigma_c),abs(sigma_r)), sigma_c )
+    elseif ( ((h(ii,jj,km1) + h(ii,jj,kp1)) + 2.0*h(ii,jj,k)) > 0.0 ) then
+      sigma_l = ( u(ii,jj,k) - u(ii,jj,km1) )
+      sigma_c = ( u(ii,jj,kp1) - u(ii,jj,km1) ) * &
+                ( h(ii,jj,k) / ((h(ii,jj,km1) + h(ii,jj,kp1)) + 2.0*h(ii,jj,k)) )
+      sigma_r = ( u(ii,jj,kp1) - u(ii,jj,k) )
+
+      if ( (sigma_l * sigma_r) > 0.0 ) &
+        slope_x_h = sign( min(abs(sigma_l),abs(sigma_c),abs(sigma_r)), sigma_c )
+    endif
+
+    ! Limit the edge values
+    if ( (u(ii,jj,km1)-edge_val(ii,jj,k,1)) * (edge_val(ii,jj,k,1)-u(ii,jj,k)) < 0.0 ) then
+      edge_val(ii,jj,k,1) = u(ii,jj,k) - sign( min( abs(slope_x_h), abs(edge_val(ii,jj,k,1)-u(ii,jj,k)) ), &
+                                              slope_x_h )
+    endif
+
+    if ( (u(ii,jj,kp1)-edge_val(ii,jj,k,2)) * (edge_val(ii,jj,k,2)-u(ii,jj,k)) < 0.0 ) then
+      edge_val(ii,jj,k,2) = u(ii,jj,k) + sign( min( abs(slope_x_h), abs(edge_val(ii,jj,k,2)-u(ii,jj,k)) ), &
+                                              slope_x_h )
+    endif
+
+    ! Finally bound by neighboring cell means in case of roundoff
+    edge_val(ii,jj,k,1) = max( min( edge_val(ii,jj,k,1), max(u(ii,jj,km1), u(ii,jj,k)) ), &
+                               min(u(ii,jj,km1), u(ii,jj,k)) )
+    edge_val(ii,jj,k,2) = max( min( edge_val(ii,jj,k,2), max(u(ii,jj,kp1), u(ii,jj,k)) ), &
+                               min(u(ii,jj,kp1), u(ii,jj,k)) )
+  enddo
+
+end subroutine bound_edge_values_block
+
 !> Replace discontinuous collocated edge values with their average
 !!
 !! For each interior edge, check whether the edge values are discontinuous.
@@ -126,6 +199,36 @@ subroutine average_discontinuous_edge_values( N, edge_val )
   enddo ! end loop on interior edges
 
 end subroutine average_discontinuous_edge_values
+
+!> Replace discontinuous edge values with their average for a block of columns that each have
+!! their own number of cells, as in average_discontinuous_edge_values.
+subroutine average_discontinuous_edge_values_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, edge_val)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)    :: do_ij(nib,njb)         !< True for the columns to work on
+  integer, intent(in)    :: nk                     !< The third dimension of the block arrays
+  integer, intent(in)    :: n0(nib,njb)            !< The number of cells in each column, at most nk
+  integer, intent(in)    :: n0max                  !< The largest n0 of the columns being worked on
+  real,    intent(inout) :: edge_val(nib,njb,nk,2) !< Edge values that may be modified [A]; the
+                                                   !! fourth index is for the two edges of each cell.
+  ! Local variables
+  real    :: u0_avg       ! avg value at given edge [A]
+  integer :: ii, jj, k
+
+  ! Each edge is only changed by the iteration for the cell above it, so the edges are independent.
+  if (n0max > 1) then ; do concurrent (k=1:n0max-1, jj=1:jje, ii=1:iie, do_ij(ii,jj) .and. (k < n0(ii,jj))) &
+      DO_LOCALITY(local(u0_avg))
+    ! Compare edge values on the right and left sides of the edge
+    if ( edge_val(ii,jj,k,2) /= edge_val(ii,jj,k+1,1) ) then
+      u0_avg = 0.5 * ( edge_val(ii,jj,k,2) + edge_val(ii,jj,k+1,1) )
+      edge_val(ii,jj,k,2) = u0_avg
+      edge_val(ii,jj,k+1,1) = u0_avg
+    endif
+  enddo ; endif
+
+end subroutine average_discontinuous_edge_values_block
 
 !> Check discontinuous edge values and replace them with their average if not monotonic
 !!
@@ -192,6 +295,45 @@ subroutine edge_values_explicit_h2( N, h, u, edge_val )
   enddo
 
 end subroutine edge_values_explicit_h2
+
+!> Compute h2 edge values (explicit second order accurate) for a block of columns that each have
+!! their own number of cells, as in edge_values_explicit_h2.
+subroutine edge_values_explicit_h2_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h, u, edge_val)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)    :: do_ij(nib,njb)         !< True for the columns to work on
+  integer, intent(in)    :: nk                     !< The third dimension of the block arrays
+  integer, intent(in)    :: n0(nib,njb)            !< The number of cells in each column, at most nk
+  integer, intent(in)    :: n0max                  !< The largest n0 of the columns being worked on
+  real,    intent(in)    :: h(nib,njb,nk)          !< cell widths [H]
+  real,    intent(in)    :: u(nib,njb,nk)          !< cell average properties in arbitrary units [A]
+  real,    intent(inout) :: edge_val(nib,njb,nk,2) !< Returned edge values [A]; the
+                                                   !! fourth index is for the two edges of each cell.
+  ! Local variables
+  integer :: ii, jj, k
+
+  ! Boundary edge values are simply equal to the boundary cell averages
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+    edge_val(ii,jj,1,1) = u(ii,jj,1)
+    edge_val(ii,jj,n0(ii,jj),2) = u(ii,jj,n0(ii,jj))
+  enddo
+
+  if (n0max > 1) then ; do concurrent (k=2:n0max, jj=1:jje, ii=1:iie, do_ij(ii,jj) .and. (k <= n0(ii,jj)))
+    ! Compute left edge value
+    if (h(ii,jj,k-1) + h(ii,jj,k) == 0.0) then    ! Avoid singularities when h0+h1=0
+      edge_val(ii,jj,k,1) = 0.5 * (u(ii,jj,k-1) + u(ii,jj,k))
+    else
+      edge_val(ii,jj,k,1) = ( u(ii,jj,k-1)*h(ii,jj,k) + u(ii,jj,k)*h(ii,jj,k-1) ) / &
+                            ( h(ii,jj,k-1) + h(ii,jj,k) )
+    endif
+
+    ! Left edge value of the current cell is equal to right edge value of left cell
+    edge_val(ii,jj,k-1,2) = edge_val(ii,jj,k,1)
+  enddo ; endif
+
+end subroutine edge_values_explicit_h2_block
 
 !> Compute h4 edge values (explicit fourth order accurate)
 !! in the same units as u.
