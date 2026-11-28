@@ -125,35 +125,47 @@ subroutine bound_edge_values_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h, 
   integer, optional, intent(in) :: answer_date     !< The vintage of the expressions to use
 
   ! Local variables
-  real    :: sigma_l, sigma_c, sigma_r    ! left, center and right van Leer slopes [A H-1] or [A]
   real    :: slope_x_h     ! retained PLM slope times  half grid step [A]
   logical :: use_2018_answers  ! If true use older, less accurate expressions.
   integer :: ii, jj, k, km1, kp1   ! Loop indices and the values to either side.
+  integer :: kb            ! 1 for the first cell and 2 for the last cell of a column
 
   use_2018_answers = .true. ; if (present(answer_date)) use_2018_answers = (answer_date < 20190101)
 
-  do concurrent (k=1:n0max, jj=1:jje, ii=1:iie, do_ij(ii,jj) .and. (k <= n0(ii,jj))) &
-      DO_LOCALITY(local(sigma_l, sigma_c, sigma_r, slope_x_h, km1, kp1))
-    km1 = max(1,k-1) ; kp1 = min(k+1,n0(ii,jj))
+  ! The interior cells, whose neighbors are always k-1 and k+1, are done apart from the boundary cells
+  ! so that the neighbor indices are the same in every column.
+  if (n0max > 2) then ; do concurrent (k=2:n0max-1, jj=1:jje, ii=1:iie, do_ij(ii,jj) .and. (k < n0(ii,jj))) &
+      DO_LOCALITY(local(slope_x_h))
+    slope_x_h = bound_edge_slope_x_h(h(ii,jj,k-1), h(ii,jj,k), h(ii,jj,k+1), h_neglect, &
+                                     u(ii,jj,k-1), u(ii,jj,k), u(ii,jj,k+1), use_2018_answers)
 
-    slope_x_h = 0.0
-    if (use_2018_answers) then
-      sigma_l = 2.0 * ( u(ii,jj,k) - u(ii,jj,km1) ) / ( h(ii,jj,k) + h_neglect )
-      sigma_c = 2.0 * ( u(ii,jj,kp1) - u(ii,jj,km1) ) / &
-                ( h(ii,jj,km1) + 2.0*h(ii,jj,k) + h(ii,jj,kp1) + h_neglect )
-      sigma_r = 2.0 * ( u(ii,jj,kp1) - u(ii,jj,k) ) / ( h(ii,jj,k) + h_neglect )
-
-      if ( (sigma_l * sigma_r) > 0.0 ) &
-        slope_x_h = 0.5 * h(ii,jj,k) * sign( min(abs(sigma_l),abs(sigma_c),abs(sigma_r)), sigma_c )
-    elseif ( ((h(ii,jj,km1) + h(ii,jj,kp1)) + 2.0*h(ii,jj,k)) > 0.0 ) then
-      sigma_l = ( u(ii,jj,k) - u(ii,jj,km1) )
-      sigma_c = ( u(ii,jj,kp1) - u(ii,jj,km1) ) * &
-                ( h(ii,jj,k) / ((h(ii,jj,km1) + h(ii,jj,kp1)) + 2.0*h(ii,jj,k)) )
-      sigma_r = ( u(ii,jj,kp1) - u(ii,jj,k) )
-
-      if ( (sigma_l * sigma_r) > 0.0 ) &
-        slope_x_h = sign( min(abs(sigma_l),abs(sigma_c),abs(sigma_r)), sigma_c )
+    ! Limit the edge values
+    if ( (u(ii,jj,k-1)-edge_val(ii,jj,k,1)) * (edge_val(ii,jj,k,1)-u(ii,jj,k)) < 0.0 ) then
+      edge_val(ii,jj,k,1) = u(ii,jj,k) - sign( min( abs(slope_x_h), abs(edge_val(ii,jj,k,1)-u(ii,jj,k)) ), &
+                                              slope_x_h )
     endif
+
+    if ( (u(ii,jj,k+1)-edge_val(ii,jj,k,2)) * (edge_val(ii,jj,k,2)-u(ii,jj,k)) < 0.0 ) then
+      edge_val(ii,jj,k,2) = u(ii,jj,k) + sign( min( abs(slope_x_h), abs(edge_val(ii,jj,k,2)-u(ii,jj,k)) ), &
+                                              slope_x_h )
+    endif
+
+    ! Finally bound by neighboring cell means in case of roundoff
+    edge_val(ii,jj,k,1) = max( min( edge_val(ii,jj,k,1), max(u(ii,jj,k-1), u(ii,jj,k)) ), &
+                               min(u(ii,jj,k-1), u(ii,jj,k)) )
+    edge_val(ii,jj,k,2) = max( min( edge_val(ii,jj,k,2), max(u(ii,jj,k+1), u(ii,jj,k)) ), &
+                               min(u(ii,jj,k+1), u(ii,jj,k)) )
+  enddo ; endif
+
+  ! For the sake of bounding boundary edge values, the left neighbor of the left boundary cell
+  ! is assumed to be the same as the left boundary cell and the right neighbor of the right
+  ! boundary cell is assumed to be the same as the right boundary cell. This effectively makes
+  ! boundary cells look like extrema.
+  do concurrent (kb=1:2, jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(k, km1, kp1, slope_x_h))
+    k = 1 ; if (kb == 2) k = n0(ii,jj)
+    km1 = max(1,k-1) ; kp1 = min(k+1,n0(ii,jj))
+    slope_x_h = bound_edge_slope_x_h(h(ii,jj,km1), h(ii,jj,k), h(ii,jj,kp1), h_neglect, &
+                                     u(ii,jj,km1), u(ii,jj,k), u(ii,jj,kp1), use_2018_answers)
 
     ! Limit the edge values
     if ( (u(ii,jj,km1)-edge_val(ii,jj,k,1)) * (edge_val(ii,jj,k,1)-u(ii,jj,k)) < 0.0 ) then
@@ -174,6 +186,45 @@ subroutine bound_edge_values_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h, 
   enddo
 
 end subroutine bound_edge_values_block
+
+!> The limited PLM slope times half the cell width that bound_edge_values uses to limit the edge
+!! values of a cell, given the cell and its neighbors [A]
+real elemental pure function bound_edge_slope_x_h(h_l, h_c, h_r, h_neglect, u_l, u_c, u_r, use_2018_answers) &
+    result(slope_x_h)
+  real,    intent(in) :: h_l !< Width of the left neighbor [H]
+  real,    intent(in) :: h_c !< Width of the cell [H]
+  real,    intent(in) :: h_r !< Width of the right neighbor [H]
+  real,    intent(in) :: h_neglect !< A negligibly small width [H]
+  real,    intent(in) :: u_l !< Average property of the left neighbor in arbitrary units [A]
+  real,    intent(in) :: u_c !< Average property of the cell in arbitrary units [A]
+  real,    intent(in) :: u_r !< Average property of the right neighbor in arbitrary units [A]
+  logical, intent(in) :: use_2018_answers !< If true use older, less accurate expressions.
+  ! Local variables
+  real    :: sigma_l, sigma_c, sigma_r    ! left, center and right van Leer slopes [A H-1] or [A]
+  !$omp declare target
+
+  slope_x_h = 0.0
+  if (use_2018_answers) then
+    sigma_l = 2.0 * ( u_c - u_l ) / ( h_c + h_neglect )
+    sigma_c = 2.0 * ( u_r - u_l ) / ( h_l + 2.0*h_c + h_r + h_neglect )
+    sigma_r = 2.0 * ( u_r - u_c ) / ( h_c + h_neglect )
+
+    ! The limiter is used in the local coordinate system to each cell, so for convenience store
+    ! the slope times a half grid spacing.  (See White and Adcroft JCP 2008 Eqs 19 and 20)
+    if ( (sigma_l * sigma_r) > 0.0 ) &
+      slope_x_h = 0.5 * h_c * sign( min(abs(sigma_l),abs(sigma_c),abs(sigma_r)), sigma_c )
+  elseif ( ((h_l + h_r) + 2.0*h_c) > 0.0 ) then
+    sigma_l = ( u_c - u_l )
+    sigma_c = ( u_r - u_l ) * ( h_c / ((h_l + h_r) + 2.0*h_c) )
+    sigma_r = ( u_r - u_c )
+
+    ! The limiter is used in the local coordinate system to each cell, so for convenience store
+    ! the slope times a half grid spacing.  (See White and Adcroft JCP 2008 Eqs 19 and 20)
+    if ( (sigma_l * sigma_r) > 0.0 ) &
+      slope_x_h = sign( min(abs(sigma_l),abs(sigma_c),abs(sigma_r)), sigma_c )
+  endif
+
+end function bound_edge_slope_x_h
 
 !> Replace discontinuous collocated edge values with their average
 !!
