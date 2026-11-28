@@ -10,14 +10,14 @@ use MOM_error_handler, only : MOM_error, FATAL
 use MOM_string_functions, only : uppercase
 
 use regrid_edge_values, only : edge_values_explicit_h2, edge_values_explicit_h4
-use regrid_edge_values, only : edge_values_explicit_h2_block
+use regrid_edge_values, only : edge_values_explicit_h2_block, edge_values_explicit_h4_block
 use regrid_edge_values, only : edge_values_explicit_h4cw
 use regrid_edge_values, only : edge_values_implicit_h4, edge_values_implicit_h6
 use regrid_edge_values, only : edge_slopes_implicit_h3, edge_slopes_implicit_h5
 
 use PLM_functions, only : PLM_reconstruction, PLM_boundary_extrapolation
 use PPM_functions, only : PPM_reconstruction, PPM_boundary_extrapolation
-use PPM_functions, only : PPM_monotonicity
+use PPM_functions, only : PPM_monotonicity, PPM_reconstruction_block
 use PQM_functions, only : PQM_reconstruction, PQM_boundary_extrapolation_v1
 
 use P1M_functions, only : P1M_interpolation, P1M_interpolation_block, P1M_boundary_extrapolation
@@ -370,8 +370,10 @@ logical function interp_block_supported(CS, reason)
   character(len=120) :: mesg
 
   mesg = ""
-  if (CS%interpolation_scheme /= INTERPOLATION_P1M_H2) then
-    mesg = "only the P1M_H2 interpolation scheme is supported."
+  if ((CS%interpolation_scheme /= INTERPOLATION_P1M_H2) .and. (CS%interpolation_scheme /= INTERPOLATION_PPM_H4)) then
+    mesg = "only the P1M_H2 and PPM_H4 interpolation schemes are supported."
+  elseif ((CS%interpolation_scheme == INTERPOLATION_PPM_H4) .and. (CS%answer_date < 20190101)) then
+    mesg = "PPM_H4 interpolation is only supported with answer dates of 20190101 or later."
   elseif (CS%boundary_extrapolation) then
     mesg = "boundary extrapolation is not supported."
   endif
@@ -462,7 +464,13 @@ subroutine regridding_set_ppolys_block(CS, nib, njb, iie, jje, do_ij, nk, n0, n0
                                              !! for the purpose of edge value calculations [H]
                                              !! in the same units as h0.
   ! Local variables
+  logical :: do_h4(nib,njb) ! True for the columns with enough cells for the fourth order edge values
+  logical :: do_h2(nib,njb) ! True for the columns that use second order edge values instead
+  real :: h_neg_edge  ! A negligibly small width for the purpose of edge value
+                      ! calculations in the same units as h0 [H]
   integer :: ii, jj, k, m
+
+  h_neg_edge = h_neglect ; if (present(h_neglect_edge)) h_neg_edge = h_neglect_edge
 
   ! Reset piecewise polynomials
   do concurrent (k=1:nk, jj=1:jje, ii=1:iie, do_ij(ii,jj))
@@ -483,6 +491,23 @@ subroutine regridding_set_ppolys_block(CS, nib, njb, iie, jje, do_ij, nk, n0, n0
       call edge_values_explicit_h2_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h0, densities, ppoly0_E)
       call P1M_interpolation_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h0, densities, ppoly0_E, &
                                    nc, ppoly0_coefs, h_neglect, answer_date=CS%answer_date)
+
+    case ( INTERPOLATION_PPM_H4 )
+      !$omp target enter data map(alloc: do_h4, do_h2)
+      do concurrent (jj=1:jje, ii=1:iie)
+        do_h4(ii,jj) = do_ij(ii,jj) .and. (n0(ii,jj) >= 4)
+        do_h2(ii,jj) = do_ij(ii,jj) .and. (n0(ii,jj) < 4)
+        if (do_h4(ii,jj)) degree(ii,jj) = DEGREE_2
+        if (do_h2(ii,jj)) degree(ii,jj) = DEGREE_1
+      enddo
+      call edge_values_explicit_h4_block(nib, njb, iie, jje, do_h4, nk, n0, n0max, h0, densities, ppoly0_E, &
+                                         h_neg_edge)
+      call PPM_reconstruction_block(nib, njb, iie, jje, do_h4, nk, n0, n0max, h0, densities, ppoly0_E, &
+                                    nc, ppoly0_coefs, h_neglect, answer_date=CS%answer_date)
+      call edge_values_explicit_h2_block(nib, njb, iie, jje, do_h2, nk, n0, n0max, h0, densities, ppoly0_E)
+      call P1M_interpolation_block(nib, njb, iie, jje, do_h2, nk, n0, n0max, h0, densities, ppoly0_E, &
+                                   nc, ppoly0_coefs, h_neglect, answer_date=CS%answer_date)
+      !$omp target exit data map(release: do_h4, do_h2)
 
   end select
 

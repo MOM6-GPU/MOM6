@@ -17,9 +17,9 @@ implicit none ; private
 ! The following routines are visible to the outside world
 ! -----------------------------------------------------------------------------
 public bound_edge_values, average_discontinuous_edge_values, check_discontinuous_edge_values
-public bound_edge_values_block, average_discontinuous_edge_values_block
+public bound_edge_values_block, average_discontinuous_edge_values_block, check_discontinuous_edge_values_block
 public edge_values_explicit_h2, edge_values_explicit_h4, edge_values_explicit_h4cw
-public edge_values_explicit_h2_block
+public edge_values_explicit_h2_block, edge_values_explicit_h4_block
 public edge_values_implicit_h4, edge_values_implicit_h6
 public edge_slopes_implicit_h3, edge_slopes_implicit_h5
 
@@ -253,6 +253,37 @@ subroutine check_discontinuous_edge_values( N, u, edge_val )
   enddo ! end loop on interior edges
 
 end subroutine check_discontinuous_edge_values
+
+!> Check discontinuous edge values and replace them with their average if not monotonic, for a
+!! block of columns that each have their own number of cells, as in check_discontinuous_edge_values.
+subroutine check_discontinuous_edge_values_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, u, edge_val)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)    :: do_ij(nib,njb)         !< True for the columns to work on
+  integer, intent(in)    :: nk                     !< The third dimension of the block arrays
+  integer, intent(in)    :: n0(nib,njb)            !< The number of cells in each column, at most nk
+  integer, intent(in)    :: n0max                  !< The largest n0 of the columns being worked on
+  real,    intent(in)    :: u(nib,njb,nk)          !< cell averages in arbitrary units [A]
+  real,    intent(inout) :: edge_val(nib,njb,nk,2) !< Cell edge values [A]; the
+                                                   !! fourth index is for the two edges of each cell.
+  ! Local variables
+  real    :: u0_avg       ! avg value at given edge [A]
+  integer :: ii, jj, k
+
+  ! Each edge is only changed by the iteration for the cell above it, so the edges are independent.
+  if (n0max > 1) then ; do concurrent (k=1:n0max-1, jj=1:jje, ii=1:iie, do_ij(ii,jj) .and. (k < n0(ii,jj))) &
+      DO_LOCALITY(local(u0_avg))
+    if ( (edge_val(ii,jj,k+1,1) - edge_val(ii,jj,k,2)) * (u(ii,jj,k+1) - u(ii,jj,k)) < 0.0 ) then
+      u0_avg = 0.5 * ( edge_val(ii,jj,k,2) + edge_val(ii,jj,k+1,1) )
+      u0_avg = max( min( u0_avg, max(u(ii,jj,k), u(ii,jj,k+1)) ), min(u(ii,jj,k), u(ii,jj,k+1)) )
+      edge_val(ii,jj,k,2) = u0_avg
+      edge_val(ii,jj,k+1,1) = u0_avg
+    endif
+  enddo ; endif
+
+end subroutine check_discontinuous_edge_values_block
 
 
 !> Compute h2 edge values (explicit second order accurate)
@@ -490,6 +521,155 @@ subroutine edge_values_explicit_h4( N, h, u, edge_val, h_neglect, answer_date )
   edge_val(N-1,2) = edge_val(N,1)
 
 end subroutine edge_values_explicit_h4
+
+!> Compute h4 edge values (explicit fourth order accurate) for a block of columns that each have
+!! their own number of cells, at least 4, as in edge_values_explicit_h4 with answer dates of
+!! 20190101 or later.  The expressions of end_value_h4 are copied in for the boundary values.
+subroutine edge_values_explicit_h4_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h, u, edge_val, h_neglect)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)    :: do_ij(nib,njb)         !< True for the columns to work on
+  integer, intent(in)    :: nk                     !< The third dimension of the block arrays
+  integer, intent(in)    :: n0(nib,njb)            !< The number of cells in each column, from 4 to nk
+  integer, intent(in)    :: n0max                  !< The largest n0 of the columns being worked on
+  real,    intent(in)    :: h(nib,njb,nk)          !< cell widths [H]
+  real,    intent(in)    :: u(nib,njb,nk)          !< cell average properties in arbitrary units [A]
+  real,    intent(inout) :: edge_val(nib,njb,nk,2) !< Returned edge values [A]; the fourth index
+                                                   !! is for the two edges of each cell.
+  real,    intent(in)    :: h_neglect              !< A negligibly small width [H]
+
+  ! Local variables
+  real :: h0, h1, h2, h3        ! temporary thicknesses [H]
+  real :: h_min                 ! A minimal cell width [H]
+  real :: et1, et2, et3         ! terms the expression for edge values [A H]
+  real :: I_h12                 ! The inverse of the sum of the two central thicknesses [H-1]
+  real :: I_h012, I_h123        ! Inverses of sums of three successive thicknesses [H-1]
+  real :: I_den_et2, I_den_et3  ! Inverses of denominators in edge value terms [H-2]
+  ! These are the variables of end_value_h4
+  real :: dz1, dz2, dz3, dz4    ! The limited thicknesses of the 4 layers next to the edge [H]
+  real :: u1, u2, u3, u4        ! The average properties of the 4 layers next to the edge [A]
+  real :: C1, C2, C3, C4        ! The four coefficients of a 4th order polynomial fit, in units that
+                                ! vary with the index (n) as [A H-(n-1)]
+  real :: W11, W21, W31, W12, W22, W32, W13, W23, W33, W14, W24, W34 ! The weights of successive u
+                                ! differences in the 4 closed form expressions, in units that vary
+                                ! with the second index (n) as [H-(n-1)]
+  real :: hh1, hh2, hh3, hh4    ! Copies of the layer thicknesses [H]
+  real :: h12, h23, h34         ! Sums of two successive thicknesses [H]
+  real :: h123, h234            ! Sums of three successive thicknesses [H]
+  real :: h1234                 ! Sums of all four thicknesses [H]
+  real :: I_hh12, I_h23, I_h34  ! The inverses of sums of two thicknesses [H-1]
+  real :: I_hh123, I_h234       ! The inverse of the sum of three thicknesses [H-1]
+  real :: I_h1234               ! The inverse of the sum of all four thicknesses [H-1]
+  real :: I_denom               ! The inverse of the denominator some expressions [H-3]
+  real :: I_denB3               ! The inverse of the product of three sums of thicknesses [H-3]
+  real, parameter :: min_frac = 1.0e-6 ! The square of min_frac should be much larger than roundoff [nondim]
+  integer :: N, iend, ii, jj, i
+
+  ! Loop on interior cells
+  if (n0max >= 4) then ; do concurrent (i=3:n0max-1, jj=1:jje, ii=1:iie, do_ij(ii,jj) .and. (i < n0(ii,jj))) &
+      DO_LOCALITY(local(h0, h1, h2, h3, h_min, et1, et2, et3, I_h12, I_h012, I_h123, I_den_et2, I_den_et3))
+
+    h0 = h(ii,jj,i-2)
+    h1 = h(ii,jj,i-1)
+    h2 = h(ii,jj,i)
+    h3 = h(ii,jj,i+1)
+
+    ! Avoid singularities when consecutive pairs of h vanish
+    if (h0+h1==0.0 .or. h1+h2==0.0 .or. h2+h3==0.0) then
+      h_min = hMinFrac*max( h_neglect, (h0+h1)+(h2+h3) )
+      h0 = max( h_min, h(ii,jj,i-2) )
+      h1 = max( h_min, h(ii,jj,i-1) )
+      h2 = max( h_min, h(ii,jj,i) )
+      h3 = max( h_min, h(ii,jj,i+1) )
+    endif
+
+    I_h12 = 1.0 / (h1+h2)
+    I_den_et2 = 1.0 / ( ((h0+h1)+h2)*(h0+h1) ) ; I_h012 = (h0+h1) * I_den_et2
+    I_den_et3 = 1.0 / ( (h1+(h2+h3))*(h2+h3) ) ; I_h123 = (h2+h3) * I_den_et3
+
+    et1 = ( 1.0 + (h1 * I_h012 + (h0+h1) * I_h123) ) * I_h12 * (h2*(h2+h3)) * u(ii,jj,i-1) + &
+          ( 1.0 + (h2 * I_h123 + (h2+h3) * I_h012) ) * I_h12 * (h1*(h0+h1)) * u(ii,jj,i)
+    et2 = ( h1 * (h2*(h2+h3)) * I_den_et2 ) * (u(ii,jj,i-1)-u(ii,jj,i-2))
+    et3 = ( h2 * (h1*(h0+h1)) * I_den_et3 ) * (u(ii,jj,i) - u(ii,jj,i+1))
+    edge_val(ii,jj,i,1) = (et1 + (et2 + et3)) / ((h0 + h1) + (h2 + h3))
+    edge_val(ii,jj,i-1,2) = edge_val(ii,jj,i,1)
+  enddo ; endif
+
+  ! Determine the two edge values of the first (iend=1) and last (iend=2) cells, using a coordinate
+  ! system that sets the origin at the outer interface.
+  do concurrent (iend=1:2, jj=1:jje, ii=1:iie, do_ij(ii,jj)) &
+      DO_LOCALITY(local(N, dz1, dz2, dz3, dz4, u1, u2, u3, u4, C1, C2, C3, C4)) &
+    & DO_LOCALITY(local(W11, W21, W31, W12, W22, W32, W13, W23, W33, W14, W24, W34)) &
+    & DO_LOCALITY(local(hh1, hh2, hh3, hh4, h12, h23, h34, h123, h234, h1234)) &
+    & DO_LOCALITY(local(I_hh12, I_h23, I_h34, I_hh123, I_h234, I_h1234, I_denom, I_denB3))
+    N = n0(ii,jj)
+    if (iend == 1) then
+      dz1 = max(h_neglect, h(ii,jj,1) ) ; u1 = u(ii,jj,1)
+      dz2 = max(h_neglect, h(ii,jj,2) ) ; u2 = u(ii,jj,2)
+      dz3 = max(h_neglect, h(ii,jj,3) ) ; u3 = u(ii,jj,3)
+      dz4 = max(h_neglect, h(ii,jj,4) ) ; u4 = u(ii,jj,4)
+    else
+      dz1 = max(h_neglect, h(ii,jj,N) ) ; u1 = u(ii,jj,N)
+      dz2 = max(h_neglect, h(ii,jj,N-1) ) ; u2 = u(ii,jj,N-1)
+      dz3 = max(h_neglect, h(ii,jj,N-2) ) ; u3 = u(ii,jj,N-2)
+      dz4 = max(h_neglect, h(ii,jj,N-3) ) ; u4 = u(ii,jj,N-3)
+    endif
+
+    ! This is end_value_h4(dz, u_tmp, C).
+    hh1 = dz1 ; hh2 = dz2 ; hh3 = dz3 ; hh4 = dz4
+    if ((hh2+hh3) < min_frac*hh1) hh3 = min_frac*hh1 - hh2
+    if ((hh3+hh4) < min_frac*hh1) hh4 = min_frac*hh1 - hh3
+
+    h12 = hh1+hh2 ; h23 = hh2+hh3 ; h34 = hh3+hh4
+    h123 = h12 + hh3 ; h234 = hh2 + h34 ; h1234 = h12 + h34
+    ! Find 3 reciprocals with a single division for efficiency.
+    I_denB3 = 1.0 / (h123 * h12 * h23)
+    I_hh12 = (h123 * h23) * I_denB3
+    I_h23 = (h12 * h123) * I_denB3
+    I_hh123 = (h12 * h23) * I_denB3
+    I_denom = 1.0 / ( h1234 * (h234 * h34) )
+    I_h34 = (h1234 * h234) * I_denom
+    I_h234 = (h1234 * h34) * I_denom
+    I_h1234 = (h234 * h34) * I_denom
+
+    W11 = -hh1 * (I_h1234 + I_hh123 + I_hh12)
+    W21 =  hh1 * h12 * ( I_h234 * I_h1234 + I_h23 * (I_h234 + I_hh123) )
+    W31 = -hh1 * h12 * h123 * I_denom
+
+    W12 =  2.0 * (I_hh12*(1.0 + (hh1+h12) * (I_h1234 + I_hh123)) + hh1 * I_h1234*I_hh123)
+    W22 = -2.0 * ((hh1 * h12 * I_h1234) *       (I_h23 * (I_h234 + I_hh123)) + &
+                  (hh1+h12) * ( I_h1234*I_h234 + I_h23 * (I_h234 + I_hh123) ) )
+    W32 =  2.0 * ((hh1+h12) * h123 + hh1*h12 ) * I_denom
+
+    W13 = -3.0 * I_hh12 * I_hh123* ( 1.0 + I_h1234 * ((hh1+h12)+h123) )
+    W23 =  3.0 * I_h23 * ( I_hh123 + I_h1234 * ((hh1+h12)+h123) * (I_hh123 + I_h234) )
+    W33 = -3.0 * ((hh1+h12)+h123) * I_denom
+
+    W14 =  4.0 * I_h1234 * I_hh123 * I_hh12
+    W24 = -4.0 * I_h1234 * (I_h23 * (I_hh123 + I_h234))
+    W34 =  4.0 * I_denom
+
+    C1 = ((u1 + (W11 * (u2-u1))) + (W21 * (u3-u2))) + (W31 * (u4-u3))
+    C2 = ((W12 * (u2-u1)) + (W22 * (u3-u2))) + (W32 * (u4-u3))
+    C3 = ((W13 * (u2-u1)) + (W23 * (u3-u2))) + (W33 * (u4-u3))
+    C4 = ((W14 * (u2-u1)) + (W24 * (u3-u2))) + (W34 * (u4-u3))
+
+    if (iend == 1) then
+      ! Set the edge values of the first cell
+      edge_val(ii,jj,1,1) = C1
+      edge_val(ii,jj,1,2) = C1 + dz1*(C2 + dz1*(C3 + dz1*C4))
+      edge_val(ii,jj,2,1) = edge_val(ii,jj,1,2)
+    else
+      ! Set the last and second to last edge values
+      edge_val(ii,jj,N,2) = C1
+      edge_val(ii,jj,N,1) = C1 + dz1*(C2 + dz1*(C3 + dz1*C4))
+      edge_val(ii,jj,N-1,2) = edge_val(ii,jj,N,1)
+    endif
+  enddo
+
+end subroutine edge_values_explicit_h4_block
 
 !> Compute h4 edge values (explicit fourth order accurate)
 !! in the same units as u.

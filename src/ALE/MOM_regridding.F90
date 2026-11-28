@@ -3773,10 +3773,15 @@ logical function regridding_unit_tests(verbose)
   call test_interp_grid_block(test, 'P1M_H2', 9, 9, 1000, 99991231)
   call test_interp_grid_block(test, 'P1M_H2', 9, 6, 1000, 20181231)
   call test_interp_grid_block(test, 'P1M_H2', 6, 12, 1000, 99991231)
-  call test_rho_block(test, 9, 9, 300, 0.0, .false.)
-  call test_rho_block(test, 9, 9, 300, 0.05, .false.)
-  call test_rho_block(test, 9, 9, 300, 0.05, .true.)
-  call test_rho_block(test, 9, 10, 300, 0.05, .false.)
+  call test_interp_grid_block(test, 'PPM_H4', 9, 9, 1000, 99991231)
+  call test_interp_grid_block(test, 'PPM_H4', 9, 6, 1000, 20190101)
+  call test_interp_grid_block(test, 'PPM_H4', 6, 12, 1000, 99991231)
+  call test_rho_block(test, 'P1M_H2', 9, 9, 300, 0.0, .false.)
+  call test_rho_block(test, 'P1M_H2', 9, 9, 300, 0.05, .false.)
+  call test_rho_block(test, 'P1M_H2', 9, 9, 300, 0.05, .true.)
+  call test_rho_block(test, 'P1M_H2', 9, 10, 300, 0.05, .false.)
+  call test_rho_block(test, 'PPM_H4', 9, 9, 300, 0.05, .false.)
+  call test_rho_block(test, 'PPM_H4', 9, 10, 300, 0.0, .false.)
   call test_conv_adj_block(test, 9, 300, 0, 0)
   call test_conv_adj_block(test, 9, 300, 4, 1)
   call test_conv_adj_block(test, 9, 300, 3, 2)
@@ -3912,8 +3917,9 @@ subroutine test_interp_grid_block(test, scheme, nk, n1, niter, answer_date)
 end subroutine test_interp_grid_block
 
 !> Test that build_rho_block agrees bitwise with build_rho_column on random columns
-subroutine test_rho_block(test, nz, nk, niter, min_thickness, integrate_downward)
+subroutine test_rho_block(test, scheme, nz, nk, niter, min_thickness, integrate_downward)
   type(testing), intent(inout) :: test   !< Unit testing convenience functions
+  character(len=*), intent(in) :: scheme !< Name of the interpolation scheme
   integer,       intent(in)    :: nz     !< Number of source layers
   integer,       intent(in)    :: nk     !< Number of target layers
   integer,       intent(in)    :: niter  !< Number of randomized blocks to try
@@ -3941,7 +3947,7 @@ subroutine test_rho_block(test, nz, nk, niter, min_thickness, integrate_downward
   character(len=80) :: label ! Generated label
 
   call EOS_manual_init(EOS, form_of_EOS=EOS_ROQUET_RHO)
-  call set_interp_scheme(iCS, 'P1M_H2')
+  call set_interp_scheme(iCS, scheme)
   call set_interp_extrap(iCS, .false.)
   call set_interp_answer_date(iCS, 99991231)
   h_neglect = 1.0e-30
@@ -3953,12 +3959,20 @@ subroutine test_rho_block(test, nz, nk, niter, min_thickness, integrate_downward
   do iter = 1, niter
     call random_number(h) ; h(:,:,:) = 100.0 * max(0., h(:,:,:) - 0.3) ! About 30% vanished layers
     if (mod(iter, 5) == 0) h(1,1,2:nz) = 0.0 ! A column with only one layer
-    ! Mostly stable profiles with some inversions
+    ! Mostly stable profiles with some inversions, or stable profiles for the higher order schemes,
+    ! whose interpolants can be non-monotonic with inversions
     call random_number(rnd)
     T(:,:,1) = 20.0 + 5.0*rnd(:,:,1)
-    do k=2,nz ; T(:,:,k) = T(:,:,k-1) - 4.0*(rnd(:,:,k) - 0.2) ; enddo
-    call random_number(rnd)
-    S(:,:,:) = 34.0 + 2.0*rnd(:,:,:)
+    if (scheme == 'P1M_H2') then
+      do k=2,nz ; T(:,:,k) = T(:,:,k-1) - 4.0*(rnd(:,:,k) - 0.2) ; enddo
+      call random_number(rnd)
+      S(:,:,:) = 34.0 + 2.0*rnd(:,:,:)
+    else
+      do k=2,nz ; T(:,:,k) = T(:,:,k-1) - 4.0*rnd(:,:,k) ; enddo
+      call random_number(rnd)
+      S(:,:,1) = 34.0 + 0.2*rnd(:,:,1)
+      do k=2,nz ; S(:,:,k) = S(:,:,k-1) + 0.2*rnd(:,:,k) ; enddo
+    endif
     call random_number(rnd2) ; depth(:,:) = 500.0 + 500.0*rnd2(:,:)
     call random_number(rnd2) ; do_ij(:,:) = (rnd2(:,:) > 0.1)
 
@@ -3973,7 +3987,7 @@ subroutine test_rho_block(test, nz, nk, niter, min_thickness, integrate_downward
   enddo
   call end_coord_rho(rCS)
 
-  write(label, '(a,2(a,i0),a,es8.2,a,l1)') 'build_rho_block', ' nz=', nz, ', nk=', nk, &
+  write(label, '(a,2(a,i0),a,es8.2,a,l1)') 'build_rho_block '//trim(scheme), ' nz=', nz, ', nk=', nk, &
                                            ', min_thickness=', min_thickness, ', downward=', integrate_downward
   call test%test(error, trim(label))
 
