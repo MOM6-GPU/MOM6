@@ -30,6 +30,7 @@ use MOM_regridding,       only : initialize_regridding, regridding_main, end_reg
 use MOM_regridding,       only : uniformResolution
 use MOM_regridding,       only : inflate_vanished_layers_old
 use MOM_regridding,       only : regridding_preadjust_reqs, convective_adjustment
+use MOM_regridding,       only : convective_adjustment_block
 use MOM_regridding,       only : set_target_densities_from_GV, set_target_densities
 use MOM_regridding,       only : regriddingCoordinateModeDoc, DEFAULT_COORDINATE_MODE
 use MOM_regridding,       only : regriddingInterpSchemeDoc, regriddingDefaultInterpScheme
@@ -557,10 +558,15 @@ subroutine pre_ALE_adjustments(G, GV, US, h, tv, Reg, CS, u, v)
                                     optional, intent(inout) :: v   !< Meridional velocity field [L T-1 ~> m s-1]
 
   integer :: ntr
+  integer :: nii, njj ! The i and j block sizes
 
   ! Do column-wise convective adjustment.
   ! Tracers and velocities should probably also undergo consistent adjustments.
-  if (CS%do_conv_adj) call convective_adjustment(G, GV, h, tv)
+  if (CS%do_conv_adj) then
+    nii = CS%niblock ; if (nii == 0) nii = G%iec - G%isc + 3
+    njj = CS%njblock ; if (njj == 0) njj = G%jec - G%jsc + 3
+    call convective_adjustment_block(G, GV, h, tv, nii, njj)
+  endif
 
   if (CS%use_hybgen_unmix) then
     ntr = 0 ; if (associated(Reg)) ntr = Reg%ntr
@@ -569,14 +575,13 @@ subroutine pre_ALE_adjustments(G, GV, US, h, tv, Reg, CS, u, v)
 
 end subroutine pre_ALE_adjustments
 
-!> Returns true if pre_ALE_adjustments may change the thicknesses or tracers.  This is only needed to
-!! decide whether the GPU-CPU data transfers around pre_ALE_adjustments are needed, and it gets around
-!! the privacy of the do_conv_adj and use_hybgen_unmix flags.  Remove it once convective_adjustment
-!! and hybgen_unmix are on the device.
+!> Returns true if pre_ALE_adjustments may change the thicknesses or tracers on the host.  This is only
+!! needed to decide whether the GPU-CPU data transfers around pre_ALE_adjustments are needed, and it gets
+!! around the privacy of the use_hybgen_unmix flag.  Remove it once hybgen_unmix is on the device.
 logical function pre_ALE_adjusts_state(CS)
   type(ALE_CS), pointer :: CS  !< Regridding parameters and options
 
-  pre_ALE_adjusts_state = CS%do_conv_adj .or. CS%use_hybgen_unmix
+  pre_ALE_adjusts_state = CS%use_hybgen_unmix
 end function pre_ALE_adjusts_state
 
 !> Takes care of building a new grid. The creation of the new grid can be based on z coordinates,

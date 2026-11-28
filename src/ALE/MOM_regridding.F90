@@ -167,7 +167,7 @@ end type
 
 ! The following routines are visible to the outside world
 public initialize_regridding, end_regridding, regridding_main
-public regridding_preadjust_reqs, convective_adjustment
+public regridding_preadjust_reqs, convective_adjustment, convective_adjustment_block
 public inflate_vanished_layers_old, check_grid_column
 public set_regrid_params, get_regrid_size, write_regrid_file
 public uniformResolution, setCoordinateResolution
@@ -2920,6 +2920,112 @@ subroutine convective_adjustment(G, GV, h, tv)
 
 end subroutine convective_adjustment
 
+!> Sort unstratified water columns by density in blocks of columns, as in convective_adjustment.
+!! All the columns of a block are swept together until none of them is changed by a sweep.
+subroutine convective_adjustment_block(G, GV, h, tv, nii, njj)
+  type(ocean_grid_type),   intent(in)    :: G    !< The ocean's grid structure
+  type(verticalGrid_type), intent(in)    :: GV   !< The ocean's vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                           intent(inout) :: h    !< Layer thicknesses [H ~> m or kg m-2]
+  type(thermo_var_ptrs),   intent(inout) :: tv   !< A structure pointing to various thermodynamic variables
+  integer,                 intent(in)    :: nii  !< The i block size
+  integer,                 intent(in)    :: njj  !< The j block size
+
+  ! Local variables
+  real, dimension(nii,njj,SZK_(GV)) :: &
+    T_b, &      ! Temperatures in the block [C ~> degC]
+    S_b, &      ! Salinities in the block [S ~> ppt]
+    h_b, &      ! Layer thicknesses in the block [H ~> m or kg m-2]
+    p_b, &      ! Zero pressures [R L2 T-2 ~> Pa]
+    densities   ! Densities in the block [R ~> kg m-3]
+  logical :: stratified(nii,njj) ! True for the columns that the latest sweep did not change
+  logical :: done(nii,njj)       ! True for the columns that are stratified
+  real    :: T0, T1       ! temperatures of two layers [C ~> degC]
+  real    :: S0, S1       ! salinities of two layers [S ~> ppt]
+  real    :: r0, r1       ! densities of two layers [R ~> kg m-3]
+  real    :: h0, h1       ! Layer thicknesses  [H ~> m or kg m-2]
+  real, pointer :: T(:,:,:), S(:,:,:) ! The temperatures [C ~> degC] and salinities [S ~> ppt]
+  logical :: any_change   ! True if the latest sweep changed any column of the block
+  integer :: EOSdom(3,2)  ! The block domain for the equation of state
+  integer :: i, j, k, nz, is, ie, js, je, isb, ieb, jsb, jeb, iie, jje, ii, jj
+
+  nz = GV%ke
+  is = G%isc-1 ; ie = G%iec+1 ; js = G%jsc-1 ; je = G%jec+1
+  T => tv%T ; S => tv%S
+
+  !$omp target enter data map(alloc: T_b, S_b, h_b, p_b, densities, stratified, done)
+
+  do jsb=js,je,njj ; do isb=is,ie,nii
+    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    iie = ieb - isb + 1 ; jje = jeb - jsb + 1
+
+    !### Doing convective adjustment based on potential densities with zero pressure seems
+    !    questionable, although it does avoid ambiguous sorting. -RWH
+    do concurrent (k=1:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      T_b(ii,jj,k) = T(i,j,k) ; S_b(ii,jj,k) = S(i,j,k) ; h_b(ii,jj,k) = h(i,j,k)
+      p_b(ii,jj,k) = 0.
+    enddo
+    do concurrent (jj=1:jje, ii=1:iie)
+      done(ii,jj) = .false.
+    enddo
+
+    ! Compute densities within the current water columns
+    EOSdom(1,1) = 1 ; EOSdom(1,2) = iie
+    EOSdom(2,1) = 1 ; EOSdom(2,2) = jje
+    EOSdom(3,1) = 1 ; EOSdom(3,2) = nz
+    call calculate_density(T_b, S_b, p_b, densities, tv%eqn_of_state, EOSdom)
+
+    ! Repeat restratification until complete
+    do
+      do concurrent (jj=1:jje)
+        do concurrent (ii=1:iie, .not.done(ii,jj))
+          stratified(ii,jj) = .true.
+        enddo
+        do k = 1,nz-1
+          do concurrent (ii=1:iie, .not.done(ii,jj)) DO_LOCALITY(local(T0, T1, S0, S1, r0, r1, h0, h1))
+            ! Gather information of current and next cells
+            T0 = T_b(ii,jj,k)  ; T1 = T_b(ii,jj,k+1)
+            S0 = S_b(ii,jj,k)  ; S1 = S_b(ii,jj,k+1)
+            r0 = densities(ii,jj,k) ; r1 = densities(ii,jj,k+1)
+            h0 = h_b(ii,jj,k) ; h1 = h_b(ii,jj,k+1)
+            ! If the density of the current cell is larger than the density
+            ! below it, we swap the cells and the densities within the swapped cells.
+            if ( r0 > r1 ) then
+              T_b(ii,jj,k) = T1 ; T_b(ii,jj,k+1) = T0
+              S_b(ii,jj,k) = S1 ; S_b(ii,jj,k+1) = S0
+              h_b(ii,jj,k) = h1 ; h_b(ii,jj,k+1) = h0
+              ! Because the pressures are uniform, this is what recalculating the densities in the
+              ! swapped cells gives, which convective_adjustment does.
+              densities(ii,jj,k) = r1 ; densities(ii,jj,k+1) = r0
+              stratified(ii,jj) = .false.
+            endif
+          enddo
+        enddo
+      enddo
+
+      ! Columns that a sweep does not change are complete.
+      any_change = .false.
+      do concurrent (jj=1:jje, ii=1:iie, .not.done(ii,jj)) DO_LOCALITY(reduce(.or.:any_change))
+        if (stratified(ii,jj)) then
+          done(ii,jj) = .true.
+        else
+          any_change = .true.
+        endif
+      enddo
+      if (.not.any_change) exit
+    enddo
+
+    do concurrent (k=1:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      T(i,j,k) = T_b(ii,jj,k) ; S(i,j,k) = S_b(ii,jj,k) ; h(i,j,k) = h_b(ii,jj,k)
+    enddo
+  enddo ; enddo
+
+  !$omp target exit data map(release: T_b, S_b, h_b, p_b, densities, stratified, done)
+
+end subroutine convective_adjustment_block
+
 
 !------------------------------------------------------------------------------
 !> Return a uniform resolution vector in the units of the coordinate
@@ -3671,6 +3777,9 @@ logical function regridding_unit_tests(verbose)
   call test_rho_block(test, 9, 9, 300, 0.05, .false.)
   call test_rho_block(test, 9, 9, 300, 0.05, .true.)
   call test_rho_block(test, 9, 10, 300, 0.05, .false.)
+  call test_conv_adj_block(test, 9, 300, 0, 0)
+  call test_conv_adj_block(test, 9, 300, 4, 1)
+  call test_conv_adj_block(test, 9, 300, 3, 2)
 
   regridding_unit_tests = test%summarize('regridding_unit_tests')
 
@@ -3869,6 +3978,56 @@ subroutine test_rho_block(test, nz, nk, niter, min_thickness, integrate_downward
   call test%test(error, trim(label))
 
 end subroutine test_rho_block
+
+!> Test that convective_adjustment_block agrees bitwise with convective_adjustment on random columns
+subroutine test_conv_adj_block(test, nz, niter, nii_in, njj_in)
+  type(testing), intent(inout) :: test   !< Unit testing convenience functions
+  integer,       intent(in)    :: nz     !< Number of layers
+  integer,       intent(in)    :: niter  !< Number of randomized domains to try
+  integer,       intent(in)    :: nii_in !< The i block size, or 0 for the whole domain
+  integer,       intent(in)    :: njj_in !< The j block size, or 0 for the whole domain
+  ! Local variables
+  integer, parameter :: ni = 6, nj = 4  ! The data domain size, with a halo of 1
+  type(ocean_grid_type)   :: G   ! A minimal grid with only the index bounds
+  type(verticalGrid_type) :: GV  ! A minimal vertical grid with only the number of layers
+  type(thermo_var_ptrs)   :: tv1, tv2 ! Thermodynamic variables for the column and block versions
+  type(EOS_type), target  :: EOS ! Equation of state
+  real, target :: T1(ni,nj,nz), S1(ni,nj,nz), T2(ni,nj,nz), S2(ni,nj,nz) ! Temperatures [C] and salinities [S]
+  real :: h1(ni,nj,nz), h2(ni,nj,nz) ! Layer thicknesses [H]
+  real :: rnd(ni,nj,nz)       ! Random numbers [nondim]
+  logical :: error            ! Indicates a difference
+  integer :: iter, k, nii, njj
+  character(len=80) :: label  ! Generated label
+
+  G%isd = 1 ; G%ied = ni ; G%jsd = 1 ; G%jed = nj
+  G%isc = 2 ; G%iec = ni-1 ; G%jsc = 2 ; G%jec = nj-1
+  GV%ke = nz
+  call EOS_manual_init(EOS, form_of_EOS=EOS_ROQUET_RHO)
+  tv1%eqn_of_state => EOS ; tv1%T => T1 ; tv1%S => S1
+  tv2%eqn_of_state => EOS ; tv2%T => T2 ; tv2%S => S2
+  nii = nii_in ; if (nii == 0) nii = ni
+  njj = njj_in ; if (njj == 0) njj = nj
+
+  error = .false.
+  do iter = 1, niter
+    ! Mostly stable profiles with some inversions, which need several sweeps to remove
+    call random_number(rnd)
+    T1(:,:,1) = 20.0 + 5.0*rnd(:,:,1)
+    do k=2,nz ; T1(:,:,k) = T1(:,:,k-1) - 4.0*(rnd(:,:,k) - 0.3) ; enddo
+    call random_number(rnd) ; S1(:,:,:) = 34.0 + 2.0*rnd(:,:,:)
+    call random_number(h1) ; h1(:,:,:) = 100.0 * max(0., h1(:,:,:) - 0.2)
+    T2(:,:,:) = T1(:,:,:) ; S2(:,:,:) = S1(:,:,:) ; h2(:,:,:) = h1(:,:,:)
+
+    call convective_adjustment(G, GV, h1, tv1)
+    call convective_adjustment_block(G, GV, h2, tv2, nii, njj)
+    if (any(T1(:,:,:) /= T2(:,:,:)) .or. any(S1(:,:,:) /= S2(:,:,:)) .or. any(h1(:,:,:) /= h2(:,:,:))) &
+      error = .true.
+  enddo
+
+  write(label, '(a,2(a,i0))') 'convective_adjustment_block', ' nii=', nii_in, ', njj=', njj_in
+  call test%test(error, trim(label))
+
+end subroutine test_conv_adj_block
 
 !> Test that filtered_grid_motion_block agrees bitwise with filtered_grid_motion on random columns
 subroutine test_filtered_block(test, nk, niter, old_grid_weight, zs, zd)
