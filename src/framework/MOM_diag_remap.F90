@@ -460,7 +460,9 @@ subroutine diag_remap_update_block(remap_cs, G, GV, h, T, S, eqn_of_state, botto
 
   allocate(h_b(nii,njj,nz), T_b(nii,njj,nz), S_b(nii,njj,nz), zI(nii,njj,nzt+1))
   allocate(depth_b(nii,njj), h_tot(nii,njj), do_ij(nii,njj))
-  !$omp target enter data map(to: bottom_depth) map(alloc: h_target)
+  !$omp target enter data map(to: bottom_depth, h) map(alloc: h_target)
+  ! T and S are only on the device within some routines, so they are copied here when they are not.
+  !$omp target enter data map(to: T, S) if(is_rho)
   !$omp target enter data map(alloc: h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
 
   do concurrent (k=1:nzt, j=G%jsd:G%jed, i=G%isd:G%ied)
@@ -510,7 +512,8 @@ subroutine diag_remap_update_block(remap_cs, G, GV, h, T, S, eqn_of_state, botto
   enddo ; enddo
 
   !$omp target exit data map(release: h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
-  !$omp target exit data map(from: h_target) map(release: bottom_depth)
+  !$omp target exit data map(release: T, S) if(is_rho)
+  !$omp target exit data map(from: h_target) map(release: bottom_depth, h)
   deallocate(h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
 
 end subroutine diag_remap_update_block
