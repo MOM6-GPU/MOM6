@@ -178,7 +178,7 @@ public getCoordinateUnits, getCoordinateShortName, getStaticThickness
 public DEFAULT_COORDINATE_MODE
 public set_h_neglect, set_dz_neglect
 public get_zlike_CS, get_sigma_CS, get_rho_CS
-public regridding_unit_tests
+public regridding_block_supported, regridding_unit_tests
 
 !> Documentation for coordinate options
 character(len=*), parameter, public :: regriddingCoordinateModeDoc = &
@@ -3475,6 +3475,19 @@ function getCoordinateShortName( CS )
   end select ! type of grid
 
 end function getCoordinateShortName
+
+!> Returns true if the block regridding routines support the settings in CS, which are the ZSTAR
+!! coordinate and the RHO coordinate with the interpolation schemes that the block routines support.
+logical function regridding_block_supported(CS)
+  type(regridding_CS), intent(in) :: CS !< Regridding control structure
+
+  if (CS%regridding_scheme == REGRIDDING_RHO) then
+    regridding_block_supported = interp_block_supported(CS%interp_CS)
+  else
+    regridding_block_supported = (CS%regridding_scheme == REGRIDDING_ZSTAR)
+  endif
+
+end function regridding_block_supported
 
 !> Can be used to set any of the parameters for MOM_regridding.
 subroutine set_regrid_params( CS, boundary_extrapolation, min_thickness, old_grid_weight, &

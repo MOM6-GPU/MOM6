@@ -1,6 +1,7 @@
 ! This file is part of MOM6, the Modular Ocean Model version 6.
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
+#include "do_concurrent_compat.h"
 
 !> provides runtime remapping of diagnostics to z star, sigma and
 !! rho vertical coordinates.
@@ -48,10 +49,11 @@ use MOM_regridding,       only : regridding_CS, initialize_regridding, end_regri
 use MOM_regridding,       only : set_regrid_params, get_regrid_size
 use MOM_regridding,       only : getCoordinateInterfaces, set_h_neglect, set_dz_neglect
 use MOM_regridding,       only : get_zlike_CS, get_sigma_CS, get_rho_CS
+use MOM_regridding,       only : regridding_block_supported
 use regrid_consts,        only : coordinateMode
-use coord_zlike,          only : build_zstar_column
+use coord_zlike,          only : build_zstar_column, build_zstar_block
 use coord_sigma,          only : build_sigma_column
-use coord_rho,            only : build_rho_column
+use coord_rho,            only : build_rho_column, build_rho_block
 
 
 implicit none ; private
@@ -60,7 +62,7 @@ implicit none ; private
 
 public diag_remap_ctrl
 public diag_remap_init, diag_remap_end, diag_remap_update, diag_remap_do_remap
-public diag_remap_configure_axes, diag_remap_axes_configured
+public diag_remap_configure_axes, diag_remap_axes_configured, diag_remap_uses_blocks
 public diag_remap_calc_hmask
 public diag_remap_get_axes_info, diag_remap_set_active
 public diag_remap_diag_registration_closed
@@ -96,6 +98,8 @@ type :: diag_remap_ctrl
   integer :: layer_axes_id = 0 !< Vertical axes id for remapping on layers
   logical :: om4_remap_via_sub_cells !< Use the OM4-era ramap_via_sub_cells
   integer :: answer_date      !< The vintage of the order of arithmetic and expressions
+  integer :: niblock = 0      !< The i block size of the block grid calculations, or 0 for the full extent
+  integer :: njblock = 0      !< The j block size of the block grid calculations, or 0 for the full extent
                               !! to use for remapping.  Values below 20190101 recover
                               !! the answers from 2018, while higher values use more
                               !! robust forms of the same remapping expressions.
@@ -187,6 +191,13 @@ subroutine diag_remap_configure_axes(remap_cs, G, GV, US, param_file)
 
   ! Local variables
   character(len=40)  :: mod  = "MOM_diag_remap" ! This module's name.
+#ifdef __NVCOMPILER_OPENMP_GPU
+  integer, parameter :: default_niblock = 0  ! Default i block size for the block calculations
+  integer, parameter :: default_njblock = 0  ! Default j block size for the block calculations
+#else
+  integer, parameter :: default_niblock = 0  ! Default i block size for the block calculations
+  integer, parameter :: default_njblock = 1  ! Default j block size for the block calculations
+#endif
   character(len=8)   :: units
   character(len=34)  :: longname
   real, allocatable, dimension(:) :: &
@@ -198,6 +209,12 @@ subroutine diag_remap_configure_axes(remap_cs, G, GV, US, param_file)
   call initialize_regridding(remap_cs%regrid_cs, G, GV, US, GV%max_depth, param_file, mod, &
            trim(remap_cs%vertical_coord_name), "DIAG_COORD", trim(remap_cs%diag_coord_name))
   call set_regrid_params(remap_cs%regrid_cs, min_thickness=0., integrate_downward_for_e=.false.)
+
+  ! The diagnostic grids use the same block sizes as the ALE regridding, which logs them.
+  call get_param(param_file, mod, "ALE_NIBLOCK", remap_cs%niblock, &
+                 default=default_niblock, layoutParam=.true., do_not_log=.true.)
+  call get_param(param_file, mod, "ALE_NJBLOCK", remap_cs%njblock, &
+                 default=default_njblock, layoutParam=.true., do_not_log=.true.)
 
   remap_cs%nz = get_regrid_size(remap_cs%regrid_cs)
 
@@ -266,7 +283,7 @@ end function
 !! height or layer thicknesses changes. In the case of density-based
 !! coordinates then technically we should also regenerate the
 !! target grid whenever T/S change.
-subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_target)
+subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_target, on_device)
   type(diag_remap_ctrl),   intent(inout) :: remap_cs !< Diagnostic coordinate control structure
   type(ocean_grid_type),   pointer    :: G  !< The ocean's grid type
   type(verticalGrid_type), intent(in) :: GV !< ocean vertical grid structure
@@ -282,6 +299,9 @@ subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_targe
   real, dimension(SZI_(G),SZJ_(G),remap_cs%nz), &
                         intent(inout) :: h_target  !< The new diagnostic thicknesses in [H ~> m or kg m-2]
                                             !! or [Z ~> m], depending on the value of remap_cs%Z_based_coord
+  logical, optional,    intent(in)    :: on_device !< If true, h, T and S are current on the device, and
+                                            !! the grids that diag_remap_uses_blocks accepts are built
+                                            !! there.  The others are built on the host.
 
   ! Local variables
   real, dimension(remap_cs%nz + 1) :: zInterfaces ! Interface positions [H ~> m or kg m-2] or [Z ~> m]
@@ -320,6 +340,12 @@ subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_targe
                               h_neglect=h_neglect, h_neglect_edge=h_neglect_edge)
     remap_cs%initialized = .true.
   endif
+
+  if (present(on_device)) then ; if (on_device .and. diag_remap_uses_blocks(remap_cs)) then
+    call diag_remap_update_block(remap_cs, G, GV, h, T, S, eqn_of_state, bottom_depth, h_target, &
+                                 Z_unit_scale, h_neglect, h_neglect_edge)
+    return
+  endif ; endif
 
   ! Calculate the total thickness of the water column, if it is needed,
   if ((remap_cs%vertical_coord == coordinateMode('ZSTAR')) .or. &
@@ -376,6 +402,118 @@ subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_targe
   endif
 
 end subroutine diag_remap_update
+
+!> Returns true if diag_remap_update can build this diagnostic grid in blocks of columns on the device
+logical function diag_remap_uses_blocks(remap_cs)
+  type(diag_remap_ctrl), intent(in) :: remap_cs !< Diagnostic coordinate control structure
+
+  diag_remap_uses_blocks = .false.
+  if (remap_cs%Z_based_coord) return
+  if (.not.regridding_block_supported(remap_cs%regrid_cs)) return
+  if (remap_cs%vertical_coord == coordinateMode('RHO')) then
+    diag_remap_uses_blocks = .true.
+  elseif (remap_cs%vertical_coord == coordinateMode('ZSTAR')) then
+    ! The block version only uses the explicit vertical sums for the total thicknesses.
+    diag_remap_uses_blocks = (remap_cs%answer_date >= 20240201)
+  endif
+end function diag_remap_uses_blocks
+
+!> Build a ZSTAR or RHO diagnostic grid in blocks of columns, as in diag_remap_update.
+subroutine diag_remap_update_block(remap_cs, G, GV, h, T, S, eqn_of_state, bottom_depth, h_target, &
+                                   Z_unit_scale, h_neglect, h_neglect_edge)
+  type(diag_remap_ctrl),   intent(in)    :: remap_cs !< Diagnostic coordinate control structure
+  type(ocean_grid_type),   intent(in)    :: G  !< The ocean's grid type
+  type(verticalGrid_type), intent(in)    :: GV !< ocean vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                           intent(in)    :: h  !< New thickness [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                           intent(in)    :: T  !< New temperatures [C ~> degC]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                           intent(in)    :: S  !< New salinities [S ~> ppt]
+  type(EOS_type),          intent(in)    :: eqn_of_state !< The equation of state
+  real, dimension(SZI_(G),SZJ_(G)), &
+                           intent(in)    :: bottom_depth !< The depth of the bathymetry [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),remap_cs%nz), &
+                           intent(inout) :: h_target  !< The new diagnostic thicknesses [H ~> m or kg m-2]
+  real,                    intent(in)    :: Z_unit_scale !< A conversion factor from Z-units to thickness
+                                                      !! units [H Z-1 ~> 1 or kg m-3]
+  real,                    intent(in)    :: h_neglect !< A negligible thickness [H ~> m or kg m-2]
+  real,                    intent(in)    :: h_neglect_edge !< A negligible thickness for edge values
+                                                      !! [H ~> m or kg m-2]
+  ! Local variables
+  real, allocatable :: h_b(:,:,:)  ! Layer thicknesses in the block [H ~> m or kg m-2]
+  real, allocatable :: T_b(:,:,:)  ! Temperatures in the block [C ~> degC]
+  real, allocatable :: S_b(:,:,:)  ! Salinities in the block [S ~> ppt]
+  real, allocatable :: zI(:,:,:)   ! Interface positions in the block [H ~> m or kg m-2]
+  real, allocatable :: depth_b(:,:) ! The bottom depths in the block [H ~> m or kg m-2]
+  real, allocatable :: h_tot(:,:)  ! The total thicknesses of the columns in the block [H ~> m or kg m-2]
+  logical, allocatable :: do_ij(:,:) ! True for the ocean columns of the block
+  logical :: is_rho     ! True for the RHO coordinate, and false for ZSTAR
+  logical :: not_found  ! An error flag from build_rho_block
+  integer :: nii, njj, nz, nzt, is, ie, js, je, isb, ieb, jsb, jeb, iie, jje, i, j, k, ii, jj
+
+  is = G%isc-1 ; ie = G%iec+1 ; js = G%jsc-1 ; je = G%jec+1
+  nz = GV%ke ; nzt = remap_cs%nz
+  nii = remap_cs%niblock ; if (nii == 0) nii = ie - is + 1
+  njj = remap_cs%njblock ; if (njj == 0) njj = je - js + 1
+  is_rho = (remap_cs%vertical_coord == coordinateMode('RHO'))
+
+  allocate(h_b(nii,njj,nz), T_b(nii,njj,nz), S_b(nii,njj,nz), zI(nii,njj,nzt+1))
+  allocate(depth_b(nii,njj), h_tot(nii,njj), do_ij(nii,njj))
+  !$omp target enter data map(to: bottom_depth) map(alloc: h_target)
+  !$omp target enter data map(alloc: h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
+
+  do concurrent (k=1:nzt, j=G%jsd:G%jed, i=G%isd:G%ied)
+    h_target(i,j,k) = 0.0
+  enddo
+
+  do jsb=js,je,njj ; do isb=is,ie,nii
+    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    iie = ieb - isb + 1 ; jje = jeb - jsb + 1
+
+    do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      do_ij(ii,jj) = (G%mask2dT(i,j) > 0.0)
+      depth_b(ii,jj) = bottom_depth(i,j)
+      h_tot(ii,jj) = 0.0
+    enddo
+    if (is_rho) then
+      ! The densities are found for all of the columns in the block, so all of T and S are copied.
+      do concurrent (k=1:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+        i = isb + ii - 1 ; j = jsb + jj - 1
+        h_b(ii,jj,k) = h(i,j,k) ; T_b(ii,jj,k) = T(i,j,k) ; S_b(ii,jj,k) = S(i,j,k)
+      enddo
+      call build_rho_block(get_rho_CS(remap_cs%regrid_cs), nii, njj, iie, jje, do_ij, nz, depth_b, &
+                           h_b, T_b, S_b, eqn_of_state, zI, h_neglect, h_neglect_edge, not_found)
+      if (not_found) call MOM_error(FATAL, "diag_remap_update: Could not find a target coordinate in "//&
+          "get_polynomial_coordinate.  This is caused by an inconsistent interpolant (perhaps not "//&
+          "monotonically increasing).")
+    else
+      ! Avoid using sum to have a specific order for the vertical sums.
+      do concurrent (jj=1:jje)
+        do k=1,nz
+          do concurrent (ii=1:iie) DO_LOCALITY(local(i, j))
+            i = isb + ii - 1 ; j = jsb + jj - 1
+            h_tot(ii,jj) = h_tot(ii,jj) + h(i,j,k)
+          enddo
+        enddo
+      enddo
+      ! This function call can work with the last 4 arguments all in units of [Z ~> m] or [H ~> kg m-2].
+      call build_zstar_block(get_zlike_CS(remap_cs%regrid_cs), nii, njj, iie, jje, do_ij, depth_b, h_tot, &
+                             zI, zScale=Z_unit_scale)
+    endif
+
+    do concurrent (k=1:nzt, jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      h_target(i,j,k) = zI(ii,jj,k) - zI(ii,jj,k+1)
+    enddo
+  enddo ; enddo
+
+  !$omp target exit data map(release: h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
+  !$omp target exit data map(from: h_target) map(release: bottom_depth)
+  deallocate(h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
+
+end subroutine diag_remap_update_block
 
 !> Remap diagnostic field to alternative vertical grid.
 subroutine diag_remap_do_remap(remap_cs, G, GV, US, h, OBC_u, OBC_v, staggered_in_x, staggered_in_y, &

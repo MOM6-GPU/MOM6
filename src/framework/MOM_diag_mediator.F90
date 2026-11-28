@@ -24,6 +24,7 @@ use MOM_diag_remap,       only : vertically_reintegrate_diag_field, vertically_i
 use MOM_diag_remap,       only : horizontally_average_diag_field, diag_remap_get_axes_info
 use MOM_diag_remap,       only : diag_remap_configure_axes, diag_remap_axes_configured
 use MOM_diag_remap,       only : diag_remap_diag_registration_closed, diag_remap_set_active
+use MOM_diag_remap,       only : diag_remap_uses_blocks
 use MOM_EOS,              only : EOS_type
 use MOM_error_handler,    only : MOM_error, FATAL, WARNING, is_root_pe, assert, callTree_showQuery
 use MOM_error_handler,    only : callTree_enter, callTree_leave, callTree_waypoint
@@ -3919,6 +3920,7 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
   real, dimension(:,:,:), pointer :: S_diag => NULL() ! The layer salinities for diagnostics [S ~> ppt]
   real, dimension(:,:,:), pointer :: SpV_diag => NULL() ! The layer specific volumes for diagnostics [R-1 ~> m3 kg-1]
   logical :: copy_h, copy_TS, copy_SpV ! Which device fields to copy to the host
+  logical :: on_device ! If true, the device copies of the state are current
   real, dimension(diag_cs%G%isd:diag_cS%G%ied, diag_cs%G%jsd:diag_cS%G%jed, diag_cs%GV%ke) :: &
     dz_diag     ! Layer vertical extents for remapping [Z ~> m]
   logical :: update_intensive_local, update_extensive_local, dz_diag_needed
@@ -3967,10 +3969,13 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
   !   Callers opt in only where the device copies are the newer ones, because h is always on the device.
   ! A field that is not on the device is not copied.  Remove state_on_device once this routine is ported.
   copy_h = .false. ; copy_TS = .false. ; copy_SpV = .false.
+  on_device = .false. ; if (present(state_on_device)) on_device = state_on_device
   if (present(state_on_device)) then ; if (state_on_device) then
     do m=1,diag_cs%num_diag_coords ; if (diag_remap_axes_configured(diag_cs%diag_remap_cs(m))) then
       copy_h = .true.
-      if (diag_cs%diag_remap_cs(m)%vertical_coord == coordinateMode('RHO')) copy_TS = .true.
+      ! The grids that are built on the device only need the thicknesses on the host, for the field remapping.
+      if ((diag_cs%diag_remap_cs(m)%vertical_coord == coordinateMode('RHO')) .and. &
+          .not.diag_remap_uses_blocks(diag_cs%diag_remap_cs(m))) copy_TS = .true.
       if (diag_cs%diag_remap_cs(m)%Z_based_coord) copy_SpV = .true.
     endif ; enddo
   endif ; endif
@@ -4003,10 +4008,10 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
     do m=1, diag_cs%num_diag_coords
       if (diag_cs%diag_remap_cs(m)%Z_based_coord) then
         call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, dz_diag, T_diag, S_diag, &
-                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h)
+                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h, on_device=on_device)
       else
         call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, h_diag, T_diag, S_diag, &
-                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h)
+                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h, on_device=on_device)
       endif
     enddo
   endif
@@ -4016,10 +4021,10 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
     do m=1, diag_cs%num_diag_coords
       if (diag_cs%diag_remap_cs(m)%Z_based_coord) then
         call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, dz_diag, T_diag, S_diag, &
-                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h_extensive)
+                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h_extensive, on_device=on_device)
       else
         call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, h_diag, T_diag, S_diag, &
-                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h_extensive)
+                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h_extensive, on_device=on_device)
       endif
     enddo
   endif
