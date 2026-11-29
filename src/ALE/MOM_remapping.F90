@@ -1000,35 +1000,38 @@ subroutine intersect_src_tgt_grids_block(nib, njb, iie, jje, do_ij, n0, h0, n1, 
   logical, intent(out) :: bad  !< True if the intersection failed in any column, which should never happen
   ! Local variables
   integer :: i_sub ! Index of sub-cell
-  integer :: i0(nib,njb) ! Index into h0(1:n0), source column
-  integer :: i1(nib,njb) ! Index into h1(1:n1), target column
-  integer :: i_start0(nib,njb) ! Used to record which sub-cells map to source cells
-  integer :: i_start1(nib,njb) ! Used to record which sub-cells map to target cells
-  integer :: i_max(nib,njb) ! Used to record which sub-cell is the largest contribution of a source cell
-  real :: dh_max(nib,njb) ! Used to record which sub-cell is the largest contribution of a source cell [H]
-  real :: h0_supply(nib,njb), h1_supply(nib,njb) ! The amount of width available for constructing sub-cells [H]
+  integer :: i0 ! Index into h0(1:n0), source column
+  integer :: i1 ! Index into h1(1:n1), target column
+  integer :: i_start0 ! Used to record which sub-cells map to source cells
+  integer :: i_start1 ! Used to record which sub-cells map to target cells
+  integer :: i_max ! Used to record which sub-cell is the largest contribution of a source cell
+  real :: dh_max ! Used to record which sub-cell is the largest contribution of a source cell [H]
+  real :: h0_supply, h1_supply ! The amount of width available for constructing sub-cells [H]
   real :: dh ! The width of the sub-cell [H]
-  real :: dh0_eff(nib,njb) ! Running sum of source cell thickness [H]
-  logical :: src_has_volume(nib,njb) !< True if h0 has not been consumed
-  logical :: tgt_has_volume(nib,njb) !< True if h1 has not been consumed
+  real :: dh0_eff ! Running sum of source cell thickness [H]
+  logical :: src_has_volume !< True if h0 has not been consumed
+  logical :: tgt_has_volume !< True if h1 has not been consumed
   logical :: bad_col(nib,njb) ! True if the intersection failed in a column
   logical :: any_bad ! True if the intersection failed in any column
   integer :: ii, jj
 
-  !$omp target enter data map(alloc: i0, i1, i_start0, i_start1, i_max, dh_max, h0_supply, h1_supply, &
-  !$omp                              dh0_eff, src_has_volume, tgt_has_volume, bad_col)
+  !$omp target enter data map(alloc: bad_col)
 
-  ! Initialize algorithm
-  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
-    h0_supply(ii,jj) = h0(ii,jj,1)
-    h1_supply(ii,jj) = h1(ii,jj,1)
-    src_has_volume(ii,jj) = .true.
-    tgt_has_volume(ii,jj) = .true.
-    i0(ii,jj) = 1 ; i1(ii,jj) = 1
-    i_start0(ii,jj) = 1 ; i_start1(ii,jj) = 1
-    i_max(ii,jj) = 1
-    dh_max(ii,jj) = 0.
-    dh0_eff(ii,jj) = 0.
+  ! Unlike the other block routines, each column runs its whole serial recurrence here, because keeping
+  ! its dozen state variables in local scalars is faster on both the CPU and the GPU than lockstep arrays.
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) &
+      DO_LOCALITY(local(i_sub, i0, i1, i_start0, i_start1, i_max, dh_max, h0_supply, h1_supply)) &
+    & DO_LOCALITY(local(dh, dh0_eff, src_has_volume, tgt_has_volume))
+    ! Initialize algorithm
+    h0_supply = h0(ii,jj,1)
+    h1_supply = h1(ii,jj,1)
+    src_has_volume = .true.
+    tgt_has_volume = .true.
+    i0 = 1 ; i1 = 1
+    i_start0 = 1 ; i_start1 = 1
+    i_max = 1
+    dh_max = 0.
+    dh0_eff = 0.
     bad_col(ii,jj) = .false.
 
     ! First sub-cell is always vanished
@@ -1037,120 +1040,114 @@ subroutine intersect_src_tgt_grids_block(nib, njb, iie, jje, do_ij, n0, h0, n1, 
     isrc_end(ii,jj,1) = 1
     isrc_max(ii,jj,1) = 1
     isub_src(ii,jj,1) = 1
-  enddo
 
-  ! Loop over each sub-cell to calculate intersections with source and target grids
-  do concurrent (jj=1:jje)
+    ! Loop over each sub-cell to calculate intersections with source and target grids
     do i_sub = 2, n0+n1+1
-      ! ifx vectorizes this loop with masked scatters, which made it twice as slow on the CPU.
-      !DIR$ NOVECTOR
-      do concurrent (ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(dh))
 
-        ! This is the width of the sub-cell, determined by which ever column has the least
-        ! supply available to consume.
-        dh = min(h0_supply(ii,jj), h1_supply(ii,jj))
+      ! This is the width of the sub-cell, determined by which ever column has the least
+      ! supply available to consume.
+      dh = min(h0_supply, h1_supply)
 
-        ! This is the running sum of the source cell thickness. After summing over each
-        ! sub-cell, the sum of sub-cell thickness might differ from the original source
-        ! cell thickness due to round off.
-        dh0_eff(ii,jj) = dh0_eff(ii,jj) + min(dh, h0_supply(ii,jj))
+      ! This is the running sum of the source cell thickness. After summing over each
+      ! sub-cell, the sum of sub-cell thickness might differ from the original source
+      ! cell thickness due to round off.
+      dh0_eff = dh0_eff + min(dh, h0_supply)
 
-        ! Record the source index (i0) that this sub-cell integral belongs to. This
-        ! is needed to index the reconstruction coefficients for the source cell
-        ! used in the integrals of the sub-cell width.
-        isub_src(ii,jj,i_sub) = i0(ii,jj)
-        h_sub(ii,jj,i_sub) = dh
+      ! Record the source index (i0) that this sub-cell integral belongs to. This
+      ! is needed to index the reconstruction coefficients for the source cell
+      ! used in the integrals of the sub-cell width.
+      isub_src(ii,jj,i_sub) = i0
+      h_sub(ii,jj,i_sub) = dh
 
-        ! For recording the largest sub-cell within a source cell.
-        if (dh >= dh_max(ii,jj)) then
-          i_max(ii,jj) = i_sub
-          dh_max(ii,jj) = dh
-        endif
+      ! For recording the largest sub-cell within a source cell.
+      if (dh >= dh_max) then
+        i_max = i_sub
+        dh_max = dh
+      endif
 
-        ! Which ever column (source or target) has the least width left to consume determined
-        ! the width, dh, of sub-cell i_sub in the expression for dh above.
-        if (h0_supply(ii,jj) <= h1_supply(ii,jj) .and. src_has_volume(ii,jj)) then
-          ! h0_supply is smaller than h1_supply) so we consume h0_supply and increment the
-          ! source cell index.
-          h1_supply(ii,jj) = h1_supply(ii,jj) - dh ! Although this is a difference the result will
-                                                   ! be non-negative because of the conditional.
-          ! Record the sub-cell start/end index that span the source cell i0.
-          isrc_start(ii,jj,i0(ii,jj)) = i_start0(ii,jj)
-          isrc_end(ii,jj,i0(ii,jj)) = i_sub
-          i_start0(ii,jj) = i_sub + 1
-          ! Record the sub-cell that is the largest fraction of the source cell.
-          isrc_max(ii,jj,i0(ii,jj)) = i_max(ii,jj)
-          i_max(ii,jj) = i_sub + 1
-          dh_max(ii,jj) = 0.
-          ! Record the source cell thickness found by summing the sub-cell thicknesses.
-          h0_eff(ii,jj,i0(ii,jj)) = dh0_eff(ii,jj)
-          ! Move the source index.
-          if (i0(ii,jj) < n0) then
-            i0(ii,jj) = i0(ii,jj) + 1
-            h0_supply(ii,jj) = h0(ii,jj,i0(ii,jj))
-            dh0_eff(ii,jj) = 0.
-          else
-            h0_supply(ii,jj) = 0.
-            src_has_volume(ii,jj) = .false.
-          endif
-        elseif (h0_supply(ii,jj) >= h1_supply(ii,jj) .and. tgt_has_volume(ii,jj)) then
-          ! h1_supply is smaller than h0_supply) so we consume h1_supply and increment the
-          ! target cell index.
-          h0_supply(ii,jj) = h0_supply(ii,jj) - dh ! Although this is a difference the result will
-                                                   ! be non-negative because of the conditional.
-          ! Record the sub-cell start/end index that span the target cell i1.
-          itgt_start(ii,jj,i1(ii,jj)) = i_start1(ii,jj)
-          itgt_end(ii,jj,i1(ii,jj)) = i_sub
-          i_start1(ii,jj) = i_sub + 1
-          ! Move the target index.
-          if (i1(ii,jj) < n1) then
-            i1(ii,jj) = i1(ii,jj) + 1
-            h1_supply(ii,jj) = h1(ii,jj,i1(ii,jj))
-          else
-            h1_supply(ii,jj) = 0.
-            tgt_has_volume(ii,jj) = .false.
-          endif
-        elseif (src_has_volume(ii,jj)) then
-          ! We ran out of target volume but still have source cells to consume
-          h_sub(ii,jj,i_sub) = h0_supply(ii,jj)
-          ! Record the sub-cell start/end index that span the source cell i0.
-          isrc_start(ii,jj,i0(ii,jj)) = i_start0(ii,jj)
-          isrc_end(ii,jj,i0(ii,jj)) = i_sub
-          i_start0(ii,jj) = i_sub + 1
-          ! Record the sub-cell that is the largest fraction of the source cell.
-          isrc_max(ii,jj,i0(ii,jj)) = i_max(ii,jj)
-          i_max(ii,jj) = i_sub + 1
-          dh_max(ii,jj) = 0.
-          ! Record the source cell thickness found by summing the sub-cell thicknesses.
-          h0_eff(ii,jj,i0(ii,jj)) = dh0_eff(ii,jj)
-          if (i0(ii,jj) < n0) then
-            i0(ii,jj) = i0(ii,jj) + 1
-            h0_supply(ii,jj) = h0(ii,jj,i0(ii,jj))
-            dh0_eff(ii,jj) = 0.
-          else
-            h0_supply(ii,jj) = 0.
-            src_has_volume(ii,jj) = .false.
-          endif
-        elseif (tgt_has_volume(ii,jj)) then
-          ! We ran out of source volume but still have target cells to consume
-          h_sub(ii,jj,i_sub) = h1_supply(ii,jj)
-          ! Record the sub-cell start/end index that span the target cell i1.
-          itgt_start(ii,jj,i1(ii,jj)) = i_start1(ii,jj)
-          itgt_end(ii,jj,i1(ii,jj)) = i_sub
-          i_start1(ii,jj) = i_sub + 1
-          ! Move the target index.
-          if (i1(ii,jj) < n1) then
-            i1(ii,jj) = i1(ii,jj) + 1
-            h1_supply(ii,jj) = h1(ii,jj,i1(ii,jj))
-          else
-            h1_supply(ii,jj) = 0.
-            tgt_has_volume(ii,jj) = .false.
-          endif
+      ! Which ever column (source or target) has the least width left to consume determined
+      ! the width, dh, of sub-cell i_sub in the expression for dh above.
+      if (h0_supply <= h1_supply .and. src_has_volume) then
+        ! h0_supply is smaller than h1_supply) so we consume h0_supply and increment the
+        ! source cell index.
+        h1_supply = h1_supply - dh ! Although this is a difference the result will
+                                                 ! be non-negative because of the conditional.
+        ! Record the sub-cell start/end index that span the source cell i0.
+        isrc_start(ii,jj,i0) = i_start0
+        isrc_end(ii,jj,i0) = i_sub
+        i_start0 = i_sub + 1
+        ! Record the sub-cell that is the largest fraction of the source cell.
+        isrc_max(ii,jj,i0) = i_max
+        i_max = i_sub + 1
+        dh_max = 0.
+        ! Record the source cell thickness found by summing the sub-cell thicknesses.
+        h0_eff(ii,jj,i0) = dh0_eff
+        ! Move the source index.
+        if (i0 < n0) then
+          i0 = i0 + 1
+          h0_supply = h0(ii,jj,i0)
+          dh0_eff = 0.
         else
-          bad_col(ii,jj) = .true. ! This should never happen.
+          h0_supply = 0.
+          src_has_volume = .false.
         endif
+      elseif (h0_supply >= h1_supply .and. tgt_has_volume) then
+        ! h1_supply is smaller than h0_supply) so we consume h1_supply and increment the
+        ! target cell index.
+        h0_supply = h0_supply - dh ! Although this is a difference the result will
+                                                 ! be non-negative because of the conditional.
+        ! Record the sub-cell start/end index that span the target cell i1.
+        itgt_start(ii,jj,i1) = i_start1
+        itgt_end(ii,jj,i1) = i_sub
+        i_start1 = i_sub + 1
+        ! Move the target index.
+        if (i1 < n1) then
+          i1 = i1 + 1
+          h1_supply = h1(ii,jj,i1)
+        else
+          h1_supply = 0.
+          tgt_has_volume = .false.
+        endif
+      elseif (src_has_volume) then
+        ! We ran out of target volume but still have source cells to consume
+        h_sub(ii,jj,i_sub) = h0_supply
+        ! Record the sub-cell start/end index that span the source cell i0.
+        isrc_start(ii,jj,i0) = i_start0
+        isrc_end(ii,jj,i0) = i_sub
+        i_start0 = i_sub + 1
+        ! Record the sub-cell that is the largest fraction of the source cell.
+        isrc_max(ii,jj,i0) = i_max
+        i_max = i_sub + 1
+        dh_max = 0.
+        ! Record the source cell thickness found by summing the sub-cell thicknesses.
+        h0_eff(ii,jj,i0) = dh0_eff
+        if (i0 < n0) then
+          i0 = i0 + 1
+          h0_supply = h0(ii,jj,i0)
+          dh0_eff = 0.
+        else
+          h0_supply = 0.
+          src_has_volume = .false.
+        endif
+      elseif (tgt_has_volume) then
+        ! We ran out of source volume but still have target cells to consume
+        h_sub(ii,jj,i_sub) = h1_supply
+        ! Record the sub-cell start/end index that span the target cell i1.
+        itgt_start(ii,jj,i1) = i_start1
+        itgt_end(ii,jj,i1) = i_sub
+        i_start1 = i_sub + 1
+        ! Move the target index.
+        if (i1 < n1) then
+          i1 = i1 + 1
+          h1_supply = h1(ii,jj,i1)
+        else
+          h1_supply = 0.
+          tgt_has_volume = .false.
+        endif
+      else
+        bad_col(ii,jj) = .true. ! This should never happen.
+      endif
 
-      enddo
     enddo
   enddo
 
@@ -1160,8 +1157,7 @@ subroutine intersect_src_tgt_grids_block(nib, njb, iie, jje, do_ij, n0, h0, n1, 
   enddo
   bad = any_bad
 
-  !$omp target exit data map(release: i0, i1, i_start0, i_start1, i_max, dh_max, h0_supply, h1_supply, &
-  !$omp                              dh0_eff, src_has_volume, tgt_has_volume, bad_col)
+  !$omp target exit data map(release: bad_col)
 
 end subroutine intersect_src_tgt_grids_block
 
