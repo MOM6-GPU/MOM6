@@ -541,6 +541,10 @@ subroutine initialize_regridding(CS, G, GV, US, max_depth, param_file, mdl, &
   elseif (index(trim(string),'RFNC1:')==1) then
     ! Function used for set target interface densities
     ke = rho_function1( trim(string(7:)), rho_target )
+    if (main_parameters .and. (ke/=GV%ke)) then
+      call MOM_error(FATAL,trim(mdl)//', initialize_regridding: '// &
+                 'Mismatch in number of model levels and "'//trim(string)//'".')
+    endif
   elseif (index(trim(string),'HYBRID:')==1) then
     ke = GV%ke
     allocate(dz(ke))
