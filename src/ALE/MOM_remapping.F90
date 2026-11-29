@@ -235,8 +235,8 @@ subroutine extract_member_remapping_CS(CS, remapping_scheme, degree, boundary_ex
 end subroutine extract_member_remapping_CS
 
 !> Returns true if the block remapping routines support the settings in CS: the PCM, PLM or PPM_H4
-!! schemes (PPM_H4 with answer dates of 20190101 or later) with the OM4 sub-cells, no boundary
-!! extrapolation, and no checks of the reconstructions or remapping.
+!! schemes (PPM_H4 with answer dates of 20190101 or later), no boundary extrapolation, and no checks
+!! of the reconstructions or remapping.
 logical function remapping_block_supported(CS, reason)
   type(remapping_CS),         intent(in)  :: CS     !< Remapping control structure
   character(len=*), optional, intent(out) :: reason !< The first unsupported setting, or blank
@@ -249,8 +249,6 @@ logical function remapping_block_supported(CS, reason)
     mesg = "only the PCM, PLM and PPM_H4 remapping schemes are supported."
   elseif ((CS%remapping_scheme == REMAPPING_PPM_H4) .and. (CS%answer_date < 20190101)) then
     mesg = "PPM_H4 needs REMAPPING_ANSWER_DATE of 20190101 or later."
-  elseif (.not.CS%om4_remap_via_sub_cells) then
-    mesg = "REMAPPING_USE_OM4_SUBCELLS must be true."
   elseif (CS%boundary_extrapolation) then
     mesg = "boundary extrapolation is not supported."
   elseif (CS%check_reconstruction .or. CS%check_remapping) then
@@ -413,9 +411,15 @@ subroutine remapping_core_h_block(CS, nib, njb, iie, jje, do_ij, n0, h0, u0, n1,
   call build_reconstructions_block(CS, nib, njb, iie, jje, n0, do_ij, h0, u0, ppoly_coefs, ppoly_E, &
                                    slp, mslp, iMethod, PCM_cell)
 
-  call remap_src_to_sub_grid_om4_block(nib, njb, iie, jje, do_ij, n0, h0, u0, ppoly_E, ppoly_coefs, &
-                                       n1, h_sub, h0_eff, isrc_start, isrc_end, isrc_max, isub_src, &
-                                       iMethod, CS%force_bounds_in_subcell, u_sub, uh_sub)
+  if (CS%om4_remap_via_sub_cells) then
+    call remap_src_to_sub_grid_om4_block(nib, njb, iie, jje, do_ij, n0, h0, u0, ppoly_E, ppoly_coefs, &
+                                         n1, h_sub, h0_eff, isrc_start, isrc_end, isrc_max, isub_src, &
+                                         iMethod, CS%force_bounds_in_subcell, u_sub, uh_sub)
+  else
+    call remap_src_to_sub_grid_block(nib, njb, iie, jje, do_ij, n0, h0, u0, ppoly_E, ppoly_coefs, &
+                                     n1, h_sub, isrc_start, isrc_end, isrc_max, isub_src, &
+                                     iMethod, CS%force_bounds_in_subcell, u_sub, uh_sub)
+  endif
 
   call remap_sub_to_tgt_grid_om4_block(nib, njb, iie, jje, do_ij, n0, n1, h1, h_sub, u_sub, uh_sub, &
                                        itgt_start, itgt_end, CS%force_bounds_in_target, u1)
@@ -1599,6 +1603,165 @@ subroutine remap_src_to_sub_grid(n0, h0, u0, ppoly0_E, ppoly0_coefs, n1, h_sub, 
 
 end subroutine remap_src_to_sub_grid
 
+!> Remaps the PCM, PLM or PPM reconstructions of a block of columns onto their sub-cells, as in
+!! remap_src_to_sub_grid, with the cells and sub-cells in the last array index.
+subroutine remap_src_to_sub_grid_block(nib, njb, iie, jje, do_ij, n0, h0, u0, ppoly0_E, ppoly0_coefs, &
+                                       n1, h_sub, isrc_start, isrc_end, isrc_max, isub_src, &
+                                       method, force_bounds_in_subcell, u_sub, uh_sub)
+  integer, intent(in)  :: nib  !< The first dimension of the block arrays
+  integer, intent(in)  :: njb  !< The second dimension of the block arrays
+  integer, intent(in)  :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)  :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)  :: do_ij(nib,njb)  !< True for the columns to work on
+  integer, intent(in)  :: n0      !< Number of cells in source grid
+  real,    intent(in)  :: h0(nib,njb,n0)  !< Source grid widths [H]
+  real,    intent(in)  :: u0(nib,njb,n0)  !< Source cell averages [A]
+  real,    intent(in)  :: ppoly0_E(nib,njb,n0,2)     !< Edge value of polynomial [A]
+  real,    intent(in)  :: ppoly0_coefs(nib,njb,n0,3) !< Coefficients of polynomial [A]
+  integer, intent(in)  :: n1      !< Number of cells in target grid
+  real,    intent(in)  :: h_sub(nib,njb,n0+n1+1) !< Overlapping sub-cell thicknesses, h_sub [H]
+  integer, intent(in)  :: isrc_start(nib,njb,n0) !< Index of first sub-cell within each source cell
+  integer, intent(in)  :: isrc_end(nib,njb,n0) !< Index of last sub-cell within each source cell
+  integer, intent(in)  :: isrc_max(nib,njb,n0) !< Index of thickest sub-cell within each source cell
+  integer, intent(in)  :: isub_src(nib,njb,n0+n1+1) !< Index of source cell for each sub-cell
+  integer, intent(in)  :: method  !< Remapping scheme to use
+  logical, intent(in)  :: force_bounds_in_subcell !< Force sub-cell values to be bounded
+  real,    intent(inout) :: u_sub(nib,njb,n0+n1+1) !< Sub-cell cell averages [A]
+  real,    intent(inout) :: uh_sub(nib,njb,n0+n1+1) !< Sub-cell cell integrals [A H]
+  ! Local variables
+  integer :: i_sub ! Index of sub-cell
+  integer :: i0 ! Index into h0(1:n0), source column
+  integer :: i_max ! Used to record which sub-cell is the largest contribution of a source cell
+  real :: dh_max ! Used to record which sub-cell is the largest contribution of a source cell [H]
+  real :: xa(nib,njb) ! Non-dimensional position within a source cell (0..1) [nondim]
+  real :: xb ! Non-dimensional position within a source cell (0..1) [nondim]
+  real :: dh ! The width of the sub-cell [H]
+  real :: duh ! The total amount of accumulated stuff (u*h) [A H]
+  real :: dh0_eff(nib,njb) ! Running sum of source cell thickness [H]
+  integer :: i0_last_thick_cell(nib,njb) ! The last source cell with a positive thickness
+  integer :: iMethod ! A copy of method
+  integer :: ii, jj
+
+  iMethod = method
+  !$omp target enter data map(alloc: xa, dh0_eff, i0_last_thick_cell)
+
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+    i0_last_thick_cell(ii,jj) = 0
+  enddo
+  do concurrent (jj=1:jje)
+    do i0 = 1, n0
+      do concurrent (ii=1:iie, do_ij(ii,jj))
+        if (h0(ii,jj,i0)>0.) i0_last_thick_cell(ii,jj) = i0
+      enddo
+    enddo
+  enddo
+
+  ! Loop over each sub-cell to calculate average/integral values within each sub-cell.
+  ! Uses: h_sub, isub_src, h0_eff
+  ! Sets: u_sub, uh_sub
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+    xa(ii,jj) = 0.
+    dh0_eff(ii,jj) = 0.
+  enddo
+  do concurrent (jj=1:jje)
+    do i_sub = 1, n0+n1
+      do concurrent (ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(dh, i0, xb))
+
+        ! Sub-cell thickness from loop above
+        dh = h_sub(ii,jj,i_sub)
+
+        ! Source cell
+        i0 = isub_src(ii,jj,i_sub)
+
+        ! Evaluate average and integral for sub-cell i_sub.
+        ! Integral is over distance dh but expressed in terms of non-dimensional
+        ! positions with source cell from xa to xb  (0 <= xa <= xb <= 1).
+        dh0_eff(ii,jj) = dh0_eff(ii,jj) + dh ! Cumulative thickness within the source cell
+        if (h0(ii,jj,i0)>0.) then
+          xb = dh0_eff(ii,jj) / h0(ii,jj,i0) ! This expression yields xa <= xb <= 1.0
+          xb = min(1., xb) ! This is only needed when the total target column is wider than the source column
+          u_sub(ii,jj,i_sub) = average_value_cell(iMethod, u0(ii,jj,i0), ppoly0_E(ii,jj,i0,1), &
+                                   ppoly0_E(ii,jj,i0,2), ppoly0_coefs(ii,jj,i0,1), ppoly0_coefs(ii,jj,i0,2), &
+                                   xa(ii,jj), xb)
+        else ! Vanished cell
+          xb = 1.
+          u_sub(ii,jj,i_sub) = u0(ii,jj,i0)
+        endif
+        if (force_bounds_in_subcell) then
+          ! These next two lines should not be needed but when using PQM we found roundoff
+          ! can lead to overshoots. These lines sweep issues under the rug which need to be
+          ! properly .. later. -AJA
+          u_sub(ii,jj,i_sub) = max( u_sub(ii,jj,i_sub), min(ppoly0_E(ii,jj,i0,1), ppoly0_E(ii,jj,i0,2)) )
+          u_sub(ii,jj,i_sub) = min( u_sub(ii,jj,i_sub), max(ppoly0_E(ii,jj,i0,1), ppoly0_E(ii,jj,i0,2)) )
+        endif
+        uh_sub(ii,jj,i_sub) = dh * u_sub(ii,jj,i_sub)
+
+        if (isub_src(ii,jj,i_sub+1) /= i0) then
+          ! If the next sub-cell is in a different source cell, reset the position counters
+          dh0_eff(ii,jj) = 0.
+          xa(ii,jj) = 0.
+        else
+          xa(ii,jj) = xb ! Next integral will start at end of last
+        endif
+
+      enddo
+    enddo
+  enddo
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i_sub, dh, i0, xb))
+    i_sub = n0+n1+1
+    ! Sub-cell thickness from loop above
+    dh = h_sub(ii,jj,i_sub)
+    ! Source cell
+    i0 = isub_src(ii,jj,i_sub)
+
+    ! Evaluate average and integral for sub-cell i_sub.
+    ! Integral is over distance dh but expressed in terms of non-dimensional
+    ! positions with source cell from xa to xb  (0 <= xa <= xb <= 1).
+    dh0_eff(ii,jj) = dh0_eff(ii,jj) + dh ! Cumulative thickness within the source cell
+    if (h0(ii,jj,i0)>0.) then
+      xb = dh0_eff(ii,jj) / h0(ii,jj,i0) ! This expression yields xa <= xb <= 1.0
+      xb = min(1., xb) ! This is only needed when the total target column is wider than the source column
+      u_sub(ii,jj,i_sub) = average_value_cell(iMethod, u0(ii,jj,i0), ppoly0_E(ii,jj,i0,1), &
+                               ppoly0_E(ii,jj,i0,2), ppoly0_coefs(ii,jj,i0,1), ppoly0_coefs(ii,jj,i0,2), &
+                               xa(ii,jj), xb)
+    else ! Vanished cell
+      xb = 1.
+      u_sub(ii,jj,i_sub) = u0(ii,jj,i0)
+    endif
+    if (force_bounds_in_subcell) then
+      ! These next two lines should not be needed but when using PQM we found roundoff
+      ! can lead to overshoots. These lines sweep issues under the rug which need to be
+      ! properly .. later. -AJA
+      u_sub(ii,jj,i_sub) = max( u_sub(ii,jj,i_sub), min(ppoly0_E(ii,jj,i0,1), ppoly0_E(ii,jj,i0,2)) )
+      u_sub(ii,jj,i_sub) = min( u_sub(ii,jj,i_sub), max(ppoly0_E(ii,jj,i0,1), ppoly0_E(ii,jj,i0,2)) )
+    endif
+    uh_sub(ii,jj,i_sub) = dh * u_sub(ii,jj,i_sub)
+  enddo
+
+  ! Loop over each source cell substituting the integral/average for the thickest sub-cell (within
+  ! the source cell) with the residual of the source cell integral minus the other sub-cell integrals
+  ! aka a genius algorithm for accurate conservation when remapping from Robert Hallberg (\@Hallberg-NOAA).
+  ! Uses: i0_last_thick_cell, isrc_max, h_sub, isrc_start, isrc_end, uh_sub, u0, h0
+  ! Updates: uh_sub
+  ! Each source cell has its own range of sub-cells, so the source cells are independent.
+  do concurrent (i0=1:n0, jj=1:jje, ii=1:iie, do_ij(ii,jj) .and. (i0 <= i0_last_thick_cell(ii,jj))) &
+      DO_LOCALITY(local(i_max, dh_max, duh, i_sub))
+    i_max = isrc_max(ii,jj,i0)
+    dh_max = h_sub(ii,jj,i_max)
+    if (dh_max > 0.) then
+      ! duh will be the sum of sub-cell integrals within the source cell except for the thickest sub-cell.
+      duh = 0.
+      do i_sub = isrc_start(ii,jj,i0), isrc_end(ii,jj,i0)
+        if (i_sub /= i_max) duh = duh + uh_sub(ii,jj,i_sub)
+      enddo
+      uh_sub(ii,jj,i_max) = u0(ii,jj,i0)*h0(ii,jj,i0) - duh
+    endif
+  enddo
+
+  !$omp target exit data map(release: xa, dh0_eff, i0_last_thick_cell)
+
+end subroutine remap_src_to_sub_grid_block
+
 !> Remaps column of n0+n1+1 values usub on sub-grid h_sub to targets on grid h1
 !! using the OM4-era algorithm
 subroutine remap_sub_to_tgt_grid_om4(n0, n1, h1, h_sub, u_sub, uh_sub, &
@@ -2671,7 +2834,7 @@ end subroutine test_recon_block
 
 !> Test that the block remapping agrees bitwise with remapping_core_h on random columns
 subroutine test_remap_block(test, scheme, n0, n1, niter, h_neglect, use_PCM_cell, same_total, &
-                            force_bounds_in_subcell, force_bounds_in_target)
+                            force_bounds_in_subcell, force_bounds_in_target, om4)
   type(testing),    intent(inout) :: test    !< Unit testing convenience functions
   character(len=*), intent(in)    :: scheme  !< Name of scheme to use
   integer,          intent(in)    :: n0      !< Number of source cells
@@ -2683,6 +2846,7 @@ subroutine test_remap_block(test, scheme, n0, n1, niter, h_neglect, use_PCM_cell
                                                   !! same total thickness, up to roundoff
   logical,          intent(in)    :: force_bounds_in_subcell !< Force sub-cell values to be bounded
   logical,          intent(in)    :: force_bounds_in_target  !< Force target values to be bounded
+  logical,          intent(in)    :: om4     !< If true, use the OM4 sub-cells
   ! Local
   integer, parameter :: nib = 5, njb = 3 ! Block array sizes; the last i column is not used
   type(remapping_CS) :: CS ! Remapping control structure
@@ -2707,7 +2871,7 @@ subroutine test_remap_block(test, scheme, n0, n1, niter, h_neglect, use_PCM_cell
   logical :: error ! Indicates a difference
   character(len=120) :: label ! Generated label
 
-  call initialize_remapping(CS, scheme, boundary_extrapolation=.false., om4_remap_via_sub_cells=.true., &
+  call initialize_remapping(CS, scheme, boundary_extrapolation=.false., om4_remap_via_sub_cells=om4, &
                             force_bounds_in_subcell=force_bounds_in_subcell, &
                             force_bounds_in_target=force_bounds_in_target, nk=n0, &
                             h_neglect=h_neglect, h_neglect_edge=h_neglect)
@@ -2753,9 +2917,9 @@ subroutine test_remap_block(test, scheme, n0, n1, niter, h_neglect, use_PCM_cell
     endif ; enddo ; enddo
   enddo
 
-  write(label, '(a,2(i0,a),4(l1,a))') 'block '//trim(scheme)//' remapping, n0=', n0, ', n1=', n1, &
+  write(label, '(a,2(i0,a),5(l1,a))') 'block '//trim(scheme)//' remapping, n0=', n0, ', n1=', n1, &
       ', PCM_cell=', use_PCM_cell, ', same_total=', same_total, ', bounds=', force_bounds_in_subcell, &
-      '/', force_bounds_in_target, ''
+      '/', force_bounds_in_target, ', om4=', om4, ''
   call test%test(error, trim(label))
 
   call end_remapping(CS)
@@ -3863,20 +4027,30 @@ logical function remapping_unit_tests(verbose, num_comp_samp)
   call test_recon_block(test, 'PLM', 9, ntests, h_neglect, .true.)
   call test_recon_block(test, 'PCM', 9, ntests, h_neglect, .true.)
   call test_recon_block(test, 'PLM', 2, ntests, h_neglect, .false.)
-  call test_remap_block(test, 'PLM', 9, 9, ntests, h_neglect, .false., .true., .false., .true.)
-  call test_remap_block(test, 'PLM', 9, 9, ntests, h_neglect, .true., .true., .false., .true.)
-  call test_remap_block(test, 'PCM', 9, 9, ntests, h_neglect, .false., .true., .false., .true.)
-  call test_remap_block(test, 'PLM', 9, 6, ntests, h_neglect, .false., .false., .false., .true.)
-  call test_remap_block(test, 'PLM', 6, 9, ntests, h_neglect, .false., .false., .true., .false.)
+  call test_remap_block(test, 'PLM', 9, 9, ntests, h_neglect, .false., .true., .false., .true., .true.)
+  call test_remap_block(test, 'PLM', 9, 9, ntests, h_neglect, .true., .true., .false., .true., .true.)
+  call test_remap_block(test, 'PCM', 9, 9, ntests, h_neglect, .false., .true., .false., .true., .true.)
+  call test_remap_block(test, 'PLM', 9, 6, ntests, h_neglect, .false., .false., .false., .true., .true.)
+  call test_remap_block(test, 'PLM', 6, 9, ntests, h_neglect, .false., .false., .true., .false., .true.)
   call test_recon_block(test, 'PPM_H4', 9, ntests, h_neglect, .false.)
   call test_recon_block(test, 'PPM_H4', 9, ntests, h_neglect, .true.)
   call test_recon_block(test, 'PPM_H4', 4, ntests, h_neglect, .false.)
   call test_recon_block(test, 'PPM_H4', 3, ntests, h_neglect, .false.)
-  call test_remap_block(test, 'PPM_H4', 9, 9, ntests, h_neglect, .false., .true., .false., .true.)
-  call test_remap_block(test, 'PPM_H4', 9, 9, ntests, h_neglect, .true., .true., .false., .true.)
-  call test_remap_block(test, 'PPM_H4', 9, 6, ntests, h_neglect, .false., .false., .false., .true.)
-  call test_remap_block(test, 'PPM_H4', 6, 9, ntests, h_neglect, .false., .false., .true., .false.)
-  call test_remap_block(test, 'PPM_H4', 4, 7, ntests, h_neglect, .true., .false., .true., .true.)
+  call test_remap_block(test, 'PPM_H4', 9, 9, ntests, h_neglect, .false., .true., .false., .true., .true.)
+  call test_remap_block(test, 'PPM_H4', 9, 9, ntests, h_neglect, .true., .true., .false., .true., .true.)
+  call test_remap_block(test, 'PPM_H4', 9, 6, ntests, h_neglect, .false., .false., .false., .true., .true.)
+  call test_remap_block(test, 'PPM_H4', 6, 9, ntests, h_neglect, .false., .false., .true., .false., .true.)
+  call test_remap_block(test, 'PPM_H4', 4, 7, ntests, h_neglect, .true., .false., .true., .true., .true.)
+  call test_remap_block(test, 'PCM', 9, 9, ntests, h_neglect, .false., .true., .false., .true., .false.)
+  call test_remap_block(test, 'PLM', 9, 9, ntests, h_neglect, .false., .true., .false., .true., .false.)
+  call test_remap_block(test, 'PLM', 9, 9, ntests, h_neglect, .true., .true., .false., .true., .false.)
+  call test_remap_block(test, 'PLM', 9, 6, ntests, h_neglect, .false., .false., .false., .true., .false.)
+  call test_remap_block(test, 'PLM', 6, 9, ntests, h_neglect, .false., .false., .true., .false., .false.)
+  call test_remap_block(test, 'PPM_H4', 9, 9, ntests, h_neglect, .false., .true., .false., .true., .false.)
+  call test_remap_block(test, 'PPM_H4', 9, 9, ntests, h_neglect, .true., .true., .false., .true., .false.)
+  call test_remap_block(test, 'PPM_H4', 9, 6, ntests, h_neglect, .false., .false., .false., .true., .false.)
+  call test_remap_block(test, 'PPM_H4', 6, 9, ntests, h_neglect, .false., .false., .true., .false., .false.)
+  call test_remap_block(test, 'PPM_H4', 4, 7, ntests, h_neglect, .true., .false., .true., .true., .false.)
   call test_interp_block(test, 9, 9, ntests, .true.)
   call test_interp_block(test, 9, 6, ntests, .false.)
   call test_interp_block(test, 6, 9, ntests, .false.)
