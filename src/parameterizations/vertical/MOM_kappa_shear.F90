@@ -26,7 +26,7 @@ implicit none ; private
 !! that its columns may leave early.  Each check costs a reduction over the row on GPUs, while the
 !! levels after all of the columns of a row have left the loop cost masked work on CPUs.  This does
 !! not change answers. [nondim]
-integer, parameter :: nkc = 8
+integer, parameter :: nkc = 16
 
 #include <MOM_memory.h>
 #include "do_concurrent_compat.h"
