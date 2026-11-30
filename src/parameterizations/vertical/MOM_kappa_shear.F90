@@ -1697,12 +1697,19 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
         ks_kappa(II,jj) = GV%ke+1 ; ke_kappa(II,jj) = 0
       endif
     enddo
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
-      do K=2,nz_max ; do concurrent (II=1:iie, going(II,jj)) ; if (K <= nzc(II,jj)) then
-        if (kappa_out(II,jj,K) > 0.0) then
-          ks_kappa(II,jj) = K ; going(II,jj) = .false.
-        endif
-      endif ; enddo ; enddo
+    do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_col))
+      do K=2,nz_max
+        any_col = .false.
+        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_col))
+          any_col = any_col .or. going(II,jj)
+        enddo
+        if (.not.any_col) cycle
+        do concurrent (II=1:iie, going(II,jj)) ; if (K <= nzc(II,jj)) then
+          if (kappa_out(II,jj,K) > 0.0) then
+            ks_kappa(II,jj) = K ; going(II,jj) = .false.
+          endif
+        endif ; enddo
+      enddo
     enddo
     k_hi = 0
     do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(reduce(max: k_hi))
@@ -1710,8 +1717,13 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       if (active(II,jj)) going(II,jj) = (ks_kappa(II,jj) <= nzc(II,jj))
       if (going(II,jj)) k_hi = max(k_hi, nzc(II,jj))
     enddo
-    do concurrent (jj=1:jje) DO_LOCALITY(local(k))
+    do concurrent (jj=1:jje) DO_LOCALITY(local(k, any_col))
       do k=k_hi,2,-1
+        any_col = .false.
+        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_col))
+          any_col = any_col .or. going(II,jj)
+        enddo
+        if (.not.any_col) cycle
         do concurrent (II=1:iie, going(II,jj) .and. (k >= ks_kappa(II,jj))) ; if (k <= nzc(II,jj)) then
           if (kappa_out(II,jj,K) > 0.0) then
             ke_kappa(II,jj) = K ; going(II,jj) = .false.
@@ -1771,8 +1783,13 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       do concurrent (jj=1:jje, II=1:iie, going(II,jj)) DO_LOCALITY(reduce(min: k_lo) reduce(max: k_hi))
         k_lo = min(k_lo, max(ks_kappa(II,jj)-1,2)) ; k_hi = max(k_hi, min(ke_kappa(II,jj)+1,nzc(II,jj)))
       enddo
-      do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+      do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_col))
         do K=k_lo,k_hi
+          any_col = .false.
+          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_col))
+            any_col = any_col .or. going(II,jj)
+          enddo
+          if (.not.any_col) cycle
           do concurrent (II=1:iie, going(II,jj) .and. (K >= max(ks_kappa(II,jj)-1,2)) .and. &
                                    (K <= ke_kappa(II,jj)+1)) DO_LOCALITY(local(K_src_test))
             if (K <= nzc(II,jj)) then
@@ -1841,8 +1858,13 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       do concurrent (jj=1:jje, II=1:iie, going(II,jj)) DO_LOCALITY(reduce(min: k_lo) reduce(max: k_hi))
         k_lo = min(k_lo, max(ks_kappa(II,jj)-1,2)) ; k_hi = max(k_hi, min(ke_kappa(II,jj)+1,nzc(II,jj)))
       enddo
-      do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+      do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_col))
         do K=k_lo,k_hi
+          any_col = .false.
+          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_col))
+            any_col = any_col .or. going(II,jj)
+          enddo
+          if (.not.any_col) cycle
           do concurrent (II=1:iie, going(II,jj) .and. (K >= max(ks_kappa(II,jj)-1,2)) .and. &
                                    (K <= ke_kappa(II,jj)+1)) DO_LOCALITY(local(K_src_test))
             if (K <= nzc(II,jj)) then
@@ -2370,6 +2392,7 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
   logical, parameter :: tke_noflux_top_BC = .false.    ! that are applied to the TKE equations.
   logical :: dKdQ_iteration_bug ! A copy of CS%dKdQ_iteration_bug
   logical :: any_iterating ! True if any column of the block is still iterating
+  logical :: any_going  ! True if any column of a row is still in a loop that it may leave early
   integer :: k_lo, k_hi ! The range of interfaces worked on by any column of the block in a loop
   integer :: nz_max     ! The largest number of layers of the columns worked on
   integer :: ke_tke_max ! The largest value of ke_tke of the columns using separate steps
@@ -2571,8 +2594,13 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
     ! Loops over levels are skipped when they have no levels, because nvhpc 26.9 maps a zero-length
     ! section that starts beyond the end of an array as a negative size.
     if (k_lo <= nz_max+1) then
-      do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+      do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_going))
         do K=k_lo,nz_max+1
+          any_going = .false.
+          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+            any_going = any_going .or. going(II,jj)
+          enddo
+          if (.not.any_going) cycle
           do concurrent (II=1:iie, going(II,jj) .and. (K >= ke_tke(II,jj)+1)) ; if (K <= nzc(II,jj)+1) then
             dQ(II,jj,K) = e1(II,jj,K)*dQ(II,jj,K-1)
             tke(II,jj,K) = max(tke(II,jj,K) + dQ(II,jj,K), TKE_min)
@@ -2589,8 +2617,13 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
       if (going(II,jj)) k_lo = min(k_lo, k_exit(II,jj)+1)
     enddo
     if (k_lo <= nz_max) then
-      do concurrent (jj=1:jje) DO_LOCALITY(local(K2))
+      do concurrent (jj=1:jje) DO_LOCALITY(local(K2, any_going))
         do K2=k_lo,nz_max
+          any_going = .false.
+          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+            any_going = any_going .or. going(II,jj)
+          enddo
+          if (.not.any_going) cycle
           do concurrent (II=1:iie, going(II,jj) .and. (K2 >= k_exit(II,jj)+1)) ; if (K2 <= nzc(II,jj)) then
             if (dQ(II,jj,K2) == 0.0) then
               going(II,jj) = .false.
@@ -2628,8 +2661,13 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
         I_Ld2(II,jj,K) = dz_h_Int(II,jj,K)*(N2(II,jj,K)*Ilambda2 + f2(II,jj)) / tke(II,jj,K) + I_L2_bdry(II,jj,K)
       endif ; enddo
     endif
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+    do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_going))
       do K=2,nz_max
+        any_going = .false.
+        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+          any_going = any_going .or. going(II,jj)
+        enddo
+        if (.not.any_going) cycle
         do concurrent (II=1:iie, going(II,jj)) DO_LOCALITY(local(bKd1, bK)) ; if (K <= nzc(II,jj)) then
           dK(II,jj,K) = -kappa(II,jj,K)
           if (itt>1) &
@@ -2672,8 +2710,13 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
     do concurrent (jj=1:jje, II=1:iie, going(II,jj)) DO_LOCALITY(reduce(max: k_hi))
       k_hi = max(k_hi, ke_kappa(II,jj)-1)
     enddo
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+    do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_going))
       do K=k_hi,2,-1
+        any_going = .false.
+        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+          any_going = any_going .or. going(II,jj)
+        enddo
+        if (.not.any_going) cycle
         do concurrent (II=1:iie, going(II,jj) .and. (K <= ke_kappa(II,jj)-1))
           kappa(II,jj,K) = kappa(II,jj,K) + cK(II,jj,K+1)*kappa(II,jj,K+1)
           ! Neglect values that are smaller than kappa_trunc.
@@ -2731,8 +2774,13 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
         endif
       endif
     enddo
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+    do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_going))
       do K=2,nz_max
+        any_going = .false.
+        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+          any_going = any_going .or. going(II,jj)
+        enddo
+        if (.not.any_going) cycle
         do concurrent (II=1:iie, going(II,jj)) &
             DO_LOCALITY(local(I_Q, kap_src, decay_term_k, bK, tke_src, v1, v2, decay_term_Q, bQ))
           if (K <= nzc(II,jj)) then
@@ -2849,8 +2897,13 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
       k_lo = min(k_lo, ke_kappa(II,jj)+2)
     enddo
     if (k_lo <= nz_max+1) then
-      do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+      do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_going))
         do K=k_lo,nz_max+1
+          any_going = .false.
+          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+            any_going = any_going .or. going(II,jj)
+          enddo
+          if (.not.any_going) cycle
           do concurrent (II=1:iie, going(II,jj) .and. (K >= ke_kappa(II,jj)+2)) ; if (K <= nzc(II,jj)+1) then
             dK(II,jj,K) = 0.0
           ! Ensure that TKE+dQ will not drop below 0.5*TKE.
@@ -2916,8 +2969,13 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
       k_hi = max(k_hi, max(ke_kappa(II,jj),ke_kappa_prev(II,jj)))
     enddo
     if (k_lo <= k_hi) then
-      do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+      do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_going))
         do K=k_lo,k_hi
+          any_going = .false.
+          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+            any_going = any_going .or. going(II,jj)
+          enddo
+          if (.not.any_going) cycle
           do concurrent (II=1:iie, going(II,jj) .and. (K >= min(ks_kappa(II,jj),ks_kappa_prev(II,jj))) .and. &
                                    (K <= max(ke_kappa(II,jj),ke_kappa_prev(II,jj)))) DO_LOCALITY(local(kappa_mean))
             if (check_Newton(II,jj)) then
