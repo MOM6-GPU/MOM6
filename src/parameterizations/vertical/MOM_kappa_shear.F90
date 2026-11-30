@@ -3268,13 +3268,13 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
   ! segment is a single column.
   integer, parameter :: default_segment_width = 1 !< Default segment width [nondim].
 #else
-  !   A block size of 1 in both horizontal directions reduces the per-column working arrays to a
-  ! single column, which is how this scheme is posed on the CPU.
-  integer, parameter :: default_niblock = 0 !< Default i block size [nondim].
+  !   On the CPU a block is a few adjacent columns of a row, so that the per-column working arrays
+  ! stay in cache, and the iterations of the columns of a block are worked through together, so
+  ! that they can be vectorized.  The vertex scheme's blocks overlap by one column, so that 17 gives
+  ! it 16 columns per block.
+  integer, parameter :: default_niblock = 17 !< Default i block size [nondim].
   integer, parameter :: default_njblock = 1 !< Default j block size [nondim].
-  !   On the CPU the iterations of a few adjacent columns are worked through together, so that they
-  ! can be vectorized while sharing cache lines.
-  integer, parameter :: default_segment_width = 16 !< Default segment width [nondim].
+  integer, parameter :: default_segment_width = 0 !< Default segment width, the whole row [nondim].
 #endif
   ! This include declares and sets the variable "version".
 # include "version_variable.h"
