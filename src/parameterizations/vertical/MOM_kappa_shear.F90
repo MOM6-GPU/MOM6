@@ -2463,11 +2463,12 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
   logical, parameter :: tke_noflux_bottom_BC = .false. ! Specify the boundary conditions
   logical, parameter :: tke_noflux_top_BC = .false.    ! that are applied to the TKE equations.
   logical :: dKdQ_iteration_bug ! A copy of CS%dKdQ_iteration_bug
-  logical :: any_iterating ! True if any column of the block is still iterating
+  logical :: row_iter   ! True if any column of a row is still iterating
   logical :: any_going  ! True if any column of a row is still in a loop that it may leave early
   integer :: k_lo, k_hi ! The range of interfaces worked on by any column of a row in a loop
   integer :: nz_max     ! The largest number of layers of the columns of a row that are worked on
   integer :: ke_tke_max ! The largest value of ke_tke of the columns of a row using separate steps
+  integer :: max_RiNo_it ! A copy of CS%max_RiNo_it
   integer :: II, jj, itt, k, K2, kb, nz
 
   c_N2 = CS%C_N**2 ; c_S2 = CS%C_S**2
@@ -2479,10 +2480,12 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
   tol_err = CS%kappa_tol_err
   Shearmix_rate = CS%Shearmix_rate ; FRi_curvature = CS%FRi_curvature
   dKdQ_iteration_bug = CS%dKdQ_iteration_bug ; m_to_Z = US%m_to_Z
+  max_RiNo_it = CS%max_RiNo_it
 
-  ! Set the state of every column of the block, with no sources in the columns not worked on.
-  any_iterating = .false.
-  do concurrent (jj=1:jje) DO_LOCALITY(local(k, nz_max, k_hi, any_going) reduce(.or.: any_iterating))
+  ! Set the state of every column of the block, with no sources in the columns not worked on, then
+  ! iterate to convergence and find the final values, all for each row of the block on its own.
+  do concurrent (jj=1:jje) &
+      DO_LOCALITY(local(K, K2, k_lo, k_hi, nz_max, ke_tke_max, any_going, row_iter, itt))
     nz_max = 0
     do concurrent (II=1:iie) DO_LOCALITY(local(nz) reduce(max: nz_max))
       do_Newton(II,jj) = .false. ; abort_Newton(II,jj) = .false.
@@ -2563,19 +2566,11 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
     do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
       any_going = any_going .or. iterating(II,jj)
     enddo
-    any_iterating = any_iterating .or. any_going
-  enddo
+    row_iter = any_going
 
-  ! Iterate here to convergence to within some tolerance of order tol_err.
-  do itt=1,CS%max_RiNo_it
-    if (.not.any_iterating) exit
-    any_iterating = .false.
-    do concurrent (jj=1:jje) &
-        DO_LOCALITY(local(K, K2, k_lo, k_hi, nz_max, ke_tke_max, any_going) reduce(.or.: any_iterating))
-      nz_max = 0
-      do concurrent (II=1:iie, use_col(II,jj)) DO_LOCALITY(reduce(max: nz_max))
-        nz_max = max(nz_max, nzc(II,jj))
-      enddo
+    ! Iterate here to convergence to within some tolerance of order tol_err.
+    do itt=1,max_RiNo_it
+      if (.not.row_iter) cycle
 
     ! ----------------------------------------------------
     ! Calculate TKE, in the columns that are not using Newton's method.
@@ -3073,15 +3068,9 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
       do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
         any_going = any_going .or. iterating(II,jj)
       enddo
-      any_iterating = any_iterating .or. any_going
+      row_iter = any_going
     enddo
-  enddo
 
-  do concurrent (jj=1:jje) DO_LOCALITY(local(nz_max))
-    nz_max = 0
-    do concurrent (II=1:iie, use_col(II,jj)) DO_LOCALITY(reduce(max: nz_max))
-      nz_max = max(nz_max, nzc(II,jj))
-    enddo
     ! The columns that are still using Newton's method need K_Q to be calculated.
     do concurrent (K=1:nz_max+1, II=1:iie, do_Newton(II,jj)) ; if (K <= nzc(II,jj)+1) then
       if (K <= ks_kappa(II,jj)-1) then
