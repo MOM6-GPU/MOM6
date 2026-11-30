@@ -3048,7 +3048,8 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
         enddo
       enddo
 
-      do concurrent (II=1:iie)
+      any_going = .false.
+      do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
         going(II,jj) = (iterating(II,jj) .and. abort_Newton(II,jj))
         if (going(II,jj)) then
           do_Newton(II,jj) = .false. ; abort_Newton(II,jj) = .false.
@@ -3056,10 +3057,13 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
           Newton_err(II,jj) = 0.5*Newton_err(II,jj)
           ke_kappa_prev(II,jj) = nzc(II,jj)
         endif
+        any_going = any_going .or. going(II,jj)
       enddo
-      do concurrent (K=2:nz_max, II=1:iie, going(II,jj)) ; if (K <= nzc(II,jj)) then
-        K_Q(II,jj,K) = kappa(II,jj,K) / max(TKE(II,jj,K), TKE_min)
-      endif ; enddo
+      if (any_going) then
+        do concurrent (K=2:nz_max, II=1:iie, going(II,jj)) ; if (K <= nzc(II,jj)) then
+          K_Q(II,jj,K) = kappa(II,jj,K) / max(TKE(II,jj,K), TKE_min)
+        endif ; enddo
+      endif
 
       do concurrent (II=1:iie, iterating(II,jj))
         if (within_tolerance(II,jj)) iterating(II,jj) = .false.
@@ -3072,15 +3076,21 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
     enddo
 
     ! The columns that are still using Newton's method need K_Q to be calculated.
-    do concurrent (K=1:nz_max+1, II=1:iie, do_Newton(II,jj)) ; if (K <= nzc(II,jj)+1) then
-      if (K <= ks_kappa(II,jj)-1) then
-        K_Q(II,jj,K) = 0.0
-      elseif (K <= ke_kappa(II,jj)) then
-        K_Q(II,jj,K) = kappa(II,jj,K) / TKE(II,jj,K)
-      else
-        K_Q(II,jj,K) = 0.0
-      endif
-    endif ; enddo
+    any_going = .false.
+    do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+      any_going = any_going .or. do_Newton(II,jj)
+    enddo
+    if (any_going) then
+      do concurrent (K=1:nz_max+1, II=1:iie, do_Newton(II,jj)) ; if (K <= nzc(II,jj)+1) then
+        if (K <= ks_kappa(II,jj)-1) then
+          K_Q(II,jj,K) = 0.0
+        elseif (K <= ke_kappa(II,jj)) then
+          K_Q(II,jj,K) = kappa(II,jj,K) / TKE(II,jj,K)
+        else
+          K_Q(II,jj,K) = 0.0
+        endif
+      endif ; enddo
+    endif
 
     ! The columns with sources are those with ks_src <= ke_src.
     if (set_src) then
