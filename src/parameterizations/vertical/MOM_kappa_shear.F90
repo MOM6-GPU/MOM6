@@ -1649,11 +1649,9 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   do concurrent (jj=1:jje, II=1:iie, do_col(II,jj))
     dt_cps(II,jj) = 0.0
   enddo
-  do concurrent (jj=1:jje, II=1:iie)
-    call calculate_projected_state_segment(kappa, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, dbuoy_dT, dbuoy_dS, &
-                     CS%vel_underflow, u, v, T, Sal, N2, S2, do_col, c1, a_b, d1, ks_c, ke_c, &
-                     GV, US, nib, njb, II, II, jj)
-  enddo
+  call calculate_projected_state_block(kappa, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, dbuoy_dT, dbuoy_dS, &
+                   CS%vel_underflow, u, v, T, Sal, N2, S2, do_col, c1, a_b, d1, ks_c, ke_c, &
+                   GV, US, nib, njb, iie, jje)
   do concurrent (K=1:nz_max+1, jj=1:jje, II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
     N2_init(II,jj,K) = N2(II,jj,K)
     S2_init(II,jj,K) = S2(II,jj,K)
@@ -1761,11 +1759,9 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
         any_col = any_col .or. searching(II,jj)
       enddo
       if (.not.any_col) exit
-      do concurrent (jj=1:jje, II=1:iie)
-        call calculate_projected_state_segment(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
-                     dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, searching, &
-                     c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, II, II, jj, ks_int=ks_kappa, ke_int=ke_kappa)
-      enddo
+      call calculate_projected_state_block(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
+                   dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, searching, &
+                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_int=ks_kappa, ke_int=ke_kappa)
       do concurrent (jj=1:jje, II=1:iie)
         going(II,jj) = searching(II,jj)
         if (searching(II,jj)) then
@@ -1833,11 +1829,9 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       do concurrent (jj=1:jje, II=1:iie, refining(II,jj))
         dt_cps(II,jj) = 0.5*(dt_test(II,jj)+dt_inc(II,jj))
       enddo
-      do concurrent (jj=1:jje, II=1:iie)
-        call calculate_projected_state_segment(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
-                     dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, refining, &
-                     c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, II, II, jj, ks_int=ks_kappa, ke_int=ke_kappa)
-      enddo
+      call calculate_projected_state_block(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
+                   dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, refining, &
+                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_int=ks_kappa, ke_int=ke_kappa)
       do concurrent (jj=1:jje, II=1:iie)
         going(II,jj) = refining(II,jj)
         if (refining(II,jj)) then
@@ -1906,11 +1900,9 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       endif
     enddo
 
-    do concurrent (jj=1:jje, II=1:iie)
-      call calculate_projected_state_segment(kappa_out, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
-                   dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, mixing, &
-                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, II, II, jj, ks_int=ks_kappa, ke_int=ke_kappa)
-    enddo
+    call calculate_projected_state_block(kappa_out, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
+                 dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, mixing, &
+                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_int=ks_kappa, ke_int=ke_kappa)
 
     do concurrent (K=1:nz_max+1, jj=1:jje, II=1:iie, mixing(II,jj)) ; if (K <= nzc(II,jj)+1) then
       K_Q_tmp(II,jj,K) = K_Q(II,jj,K)
@@ -1934,11 +1926,9 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       endif ; enddo ; enddo
     enddo
 
-    do concurrent (jj=1:jje, II=1:iie)
-      call calculate_projected_state_segment(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
-                   dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, mixing, &
-                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, II, II, jj, ks_int=ks_kappa, ke_int=ke_kappa)
-    enddo
+    call calculate_projected_state_block(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
+                 dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, mixing, &
+                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_int=ks_kappa, ke_int=ke_kappa)
 
     do concurrent (jj=1:jje, II=1:iie)
       call find_kappa_tke_segment(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
@@ -1965,11 +1955,9 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       use_col(II,jj) = .false.
       if (active(II,jj)) use_col(II,jj) = (dt_rem(II,jj) > 0.0)
     enddo
-    do concurrent (jj=1:jje, II=1:iie)
-      call calculate_projected_state_segment(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
-                   dbuoy_dT, dbuoy_dS, CS%vel_underflow, u, v, T, Sal, N2, S2, use_col, &
-                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, II, II, jj)
-    enddo
+    call calculate_projected_state_block(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
+                 dbuoy_dT, dbuoy_dS, CS%vel_underflow, u, v, T, Sal, N2, S2, use_col, &
+                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje)
 
     do concurrent (jj=1:jje, II=1:iie, active(II,jj))
       if (dt_rem(II,jj) <= 0.0) active(II,jj) = .false.
@@ -1991,20 +1979,17 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 end subroutine kappa_shear_block
 
 !> This subroutine calculates the velocities, temperatures and salinities that the water columns
-!! of a segment of a row of a block will have after mixing for dt with diffusivities kappa,
-!! working through the levels of all of the columns together.  It also calculates the projected
-!! buoyancy frequency and shear.
-pure subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc, dz, I_dz_int, &
+!! of a block will have after mixing for dt with diffusivities kappa, working through the levels of
+!! all of the columns together.  It also calculates the projected buoyancy frequency and shear.
+subroutine calculate_projected_state_block(kappa, u0, v0, T0, S0, dt, nzc, dz, I_dz_int, &
                      dbuoy_dT, dbuoy_dS, vel_under, u, v, T, Sal, N2, S2, use_col, c1, a_b, d1, ks, ke, &
-                     GV, US, nib, njb, iis, iie, jj, ks_int, ke_int)
-  !$omp declare target
+                     GV, US, nib, njb, iie, jje, ks_int, ke_int)
   type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
   type(unit_scale_type),   intent(in) :: US  !< A dimensional unit scaling type
   integer, intent(in) :: nib !< The first dimension of the block-sized arrays
   integer, intent(in) :: njb !< The second dimension of the block-sized arrays
-  integer, value      :: iis !< The first block-local i-index of the segment
-  integer, value      :: iie !< The last block-local i-index of the segment
-  integer, value      :: jj  !< The block-local j-index of the row of the segment
+  integer, intent(in) :: iie !< The number of columns of the block to work on in the first dimension
+  integer, intent(in) :: jje !< The number of columns of the block to work on in the second dimension
   real, dimension(nib,njb,SZK_(GV)+1), &
                 intent(in)    :: kappa !< The diapycnal diffusivity at interfaces [H Z T-1 ~> m2 s-1 or Pa s]
   real, dimension(nib,njb,SZK_(GV)), &
@@ -2045,7 +2030,7 @@ pure subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc
   real, dimension(nib,njb,SZK_(GV)+1), &
                 intent(inout) :: S2    !< The squared shear at interfaces [T-2 ~> s-2]
   logical, dimension(nib,njb), &
-                intent(in)    :: use_col !< True for the columns of the segment to work on
+                intent(in)    :: use_col !< True for the columns of the block to work on
   real, dimension(nib,njb,SZK_(GV)+1), &
                 intent(inout) :: c1    !< Work space for a tridiagonal variable [nondim]
   real, dimension(nib,njb), &
@@ -2065,33 +2050,43 @@ pure subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc
   real :: a_a        ! A tridiagonal coupling coefficient [H ~> m or kg m-2]
   real :: b1, b1nz_0 ! Tridiagonal variables [H-1 ~> m-1 or m2 kg-1]
   real :: bd1        ! A term in the denominator of b1 [H ~> m or kg m-2]
+  real :: L_to_Z     ! A copy of US%L_to_Z, so that kernels do not copy US [Z L-1 ~> nondim]
   integer :: k_min   ! The smallest value of ks of the columns worked on
   integer :: k_max   ! The largest value of ke of the columns worked on
   integer :: kt_min  ! The smallest value of ks of the columns with a tridiagonal solver
   integer :: kt_max  ! The largest value of ke of the columns with a tridiagonal solver
   integer :: nz_copy ! The largest number of layers of the columns that are copied without mixing
-  integer :: II, k, kb, nz
+  integer :: II, jj, k, kb, nz
+
+  L_to_Z = US%L_to_Z
 
   ! Find the range of layers worked on in each column.  A column that is not worked on gets ks > ke.
-  k_min = GV%ke+1 ; k_max = 0 ; kt_min = GV%ke+1 ; kt_max = 0 ; nz_copy = 0
-  do II=iis,iie
+  do concurrent (jj=1:jje, II=1:iie)
     ks(II,jj) = 1 ; ke(II,jj) = 0
-    if (use_col(II,jj)) then
-      ke(II,jj) = nzc(II,jj)
-      if (present(ks_int)) ks(II,jj) = max(ks_int(II,jj)-1,1)
-      if (present(ke_int)) ke(II,jj) = min(ke_int(II,jj),nzc(II,jj))
-      if (ks(II,jj) <= ke(II,jj)) then
-        k_min = min(k_min, ks(II,jj)) ; k_max = max(k_max, ke(II,jj))
-        if (dt(II,jj) > 0.0) then
-          kt_min = min(kt_min, ks(II,jj)) ; kt_max = max(kt_max, ke(II,jj))
-        else
-          nz_copy = max(nz_copy, nzc(II,jj))
-        endif
-      endif
+    if (use_col(II,jj)) ke(II,jj) = nzc(II,jj)
+  enddo
+  if (present(ks_int)) then
+    do concurrent (jj=1:jje, II=1:iie, use_col(II,jj))
+      ks(II,jj) = max(ks_int(II,jj)-1,1)
+    enddo
+  endif
+  if (present(ke_int)) then
+    do concurrent (jj=1:jje, II=1:iie, use_col(II,jj))
+      ke(II,jj) = min(ke_int(II,jj),nzc(II,jj))
+    enddo
+  endif
+  k_min = GV%ke+1 ; k_max = 0 ; kt_min = GV%ke+1 ; kt_max = 0 ; nz_copy = 0
+  do concurrent (jj=1:jje, II=1:iie, ks(II,jj) <= ke(II,jj)) &
+      DO_LOCALITY(reduce(min: k_min, kt_min) reduce(max: k_max, kt_max, nz_copy))
+    k_min = min(k_min, ks(II,jj)) ; k_max = max(k_max, ke(II,jj))
+    if (dt(II,jj) > 0.0) then
+      kt_min = min(kt_min, ks(II,jj)) ; kt_max = max(kt_max, ke(II,jj))
+    else
+      nz_copy = max(nz_copy, nzc(II,jj))
     endif
   enddo
 
-  do II=iis,iie ; if (ks(II,jj) <= ke(II,jj)) then ; if (dt(II,jj) > 0.0) then
+  do concurrent (jj=1:jje, II=1:iie, ks(II,jj) <= ke(II,jj)) DO_LOCALITY(local(k, b1)) ; if (dt(II,jj) > 0.0) then
     k = ks(II,jj)
     a_b(II,jj) = dt(II,jj)*(kappa(II,jj,k+1)*I_dz_int(II,jj,k+1))
     b1 = 1.0 / (dz(II,jj,k) + a_b(II,jj))
@@ -2099,77 +2094,91 @@ pure subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc
 
     u(II,jj,k) = (b1 * dz(II,jj,k))*u0(II,jj,k) ; v(II,jj,k) = (b1 * dz(II,jj,k))*v0(II,jj,k)
     T(II,jj,k) = (b1 * dz(II,jj,k))*T0(II,jj,k) ; Sal(II,jj,k) = (b1 * dz(II,jj,k))*S0(II,jj,k)
-  endif ; endif ; enddo
-  do K=kt_min+1,kt_max-1 ; do II=iis,iie
-    if ((K >= ks(II,jj)+1) .and. (K <= ke(II,jj)-1)) then ; if (dt(II,jj) > 0.0) then
+  endif ; enddo
+  ! Loops over levels are skipped when they have no levels, because nvhpc 26.9 maps a zero-length
+  ! section that starts beyond the end of an array as a negative size.
+  if (kt_min+1 <= kt_max-1) then
+    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+      do K=kt_min+1,kt_max-1
+        do concurrent (II=1:iie, (K >= ks(II,jj)+1) .and. (K <= ke(II,jj)-1)) DO_LOCALITY(local(a_a, bd1, b1))
+          if (dt(II,jj) > 0.0) then
+            a_a = a_b(II,jj)
+            a_b(II,jj) = dt(II,jj)*(kappa(II,jj,K+1)*I_dz_int(II,jj,K+1))
+            bd1 = dz(II,jj,k) + d1(II,jj)*a_a
+            b1 = 1.0 / (bd1 + a_b(II,jj))
+            c1(II,jj,K+1) = a_b(II,jj) * b1 ; d1(II,jj) = bd1 * b1 ! d1 = 1 - c1
+
+            u(II,jj,k) = b1 * (dz(II,jj,k)*u0(II,jj,k) + a_a*u(II,jj,k-1))
+            v(II,jj,k) = b1 * (dz(II,jj,k)*v0(II,jj,k) + a_a*v(II,jj,k-1))
+            T(II,jj,k) = b1 * (dz(II,jj,k)*T0(II,jj,k) + a_a*T(II,jj,k-1))
+            Sal(II,jj,k) = b1 * (dz(II,jj,k)*S0(II,jj,k) + a_a*Sal(II,jj,k-1))
+          endif
+        enddo
+      enddo
+    enddo
+  endif
+  do concurrent (jj=1:jje, II=1:iie, ks(II,jj) <= ke(II,jj)) DO_LOCALITY(local(kb, nz, a_a, b1, b1nz_0))
+    if (dt(II,jj) > 0.0) then
+      kb = ke(II,jj) ; nz = nzc(II,jj)
+      !   T and S have insulating boundary conditions, u & v use no-slip
+      ! bottom boundary conditions at the solid bottom.
+
+      ! For insulating boundary conditions or mixing simply stopping, use...
       a_a = a_b(II,jj)
-      a_b(II,jj) = dt(II,jj)*(kappa(II,jj,K+1)*I_dz_int(II,jj,K+1))
-      bd1 = dz(II,jj,k) + d1(II,jj)*a_a
-      b1 = 1.0 / (bd1 + a_b(II,jj))
-      c1(II,jj,K+1) = a_b(II,jj) * b1 ; d1(II,jj) = bd1 * b1 ! d1 = 1 - c1
+      b1 = 1.0 / (dz(II,jj,kb) + d1(II,jj)*a_a)
+      T(II,jj,kb) = b1 * (dz(II,jj,kb)*T0(II,jj,kb) + a_a*T(II,jj,kb-1))
+      Sal(II,jj,kb) = b1 * (dz(II,jj,kb)*S0(II,jj,kb) + a_a*Sal(II,jj,kb-1))
 
-      u(II,jj,k) = b1 * (dz(II,jj,k)*u0(II,jj,k) + a_a*u(II,jj,k-1))
-      v(II,jj,k) = b1 * (dz(II,jj,k)*v0(II,jj,k) + a_a*v(II,jj,k-1))
-      T(II,jj,k) = b1 * (dz(II,jj,k)*T0(II,jj,k) + a_a*T(II,jj,k-1))
-      Sal(II,jj,k) = b1 * (dz(II,jj,k)*S0(II,jj,k) + a_a*Sal(II,jj,k-1))
-    endif ; endif
-  enddo ; enddo
-  do II=iis,iie ; if (ks(II,jj) <= ke(II,jj)) then ; if (dt(II,jj) > 0.0) then
-    kb = ke(II,jj) ; nz = nzc(II,jj)
-    !   T and S have insulating boundary conditions, u & v use no-slip
-    ! bottom boundary conditions at the solid bottom.
-
-    ! For insulating boundary conditions or mixing simply stopping, use...
-    a_a = a_b(II,jj)
-    b1 = 1.0 / (dz(II,jj,kb) + d1(II,jj)*a_a)
-    T(II,jj,kb) = b1 * (dz(II,jj,kb)*T0(II,jj,kb) + a_a*T(II,jj,kb-1))
-    Sal(II,jj,kb) = b1 * (dz(II,jj,kb)*S0(II,jj,kb) + a_a*Sal(II,jj,kb-1))
-
-    !   There is no distinction between the effective boundary conditions for
-    ! tracers and velocities if the mixing is separated from the bottom, but if
-    ! the mixing goes all the way to the bottom, use no-slip BCs for velocities.
-    if (kb == nz) then
-      a_b(II,jj) = dt(II,jj)*(kappa(II,jj,nz+1)*I_dz_int(II,jj,nz+1))
-      b1nz_0 = 1.0 / ((dz(II,jj,nz) + d1(II,jj)*a_a) + a_b(II,jj))
-    else
-      b1nz_0 = b1
+      !   There is no distinction between the effective boundary conditions for
+      ! tracers and velocities if the mixing is separated from the bottom, but if
+      ! the mixing goes all the way to the bottom, use no-slip BCs for velocities.
+      if (kb == nz) then
+        a_b(II,jj) = dt(II,jj)*(kappa(II,jj,nz+1)*I_dz_int(II,jj,nz+1))
+        b1nz_0 = 1.0 / ((dz(II,jj,nz) + d1(II,jj)*a_a) + a_b(II,jj))
+      else
+        b1nz_0 = b1
+      endif
+      u(II,jj,kb) = b1nz_0 * (dz(II,jj,kb)*u0(II,jj,kb) + a_a*u(II,jj,kb-1))
+      v(II,jj,kb) = b1nz_0 * (dz(II,jj,kb)*v0(II,jj,kb) + a_a*v(II,jj,kb-1))
+      if (abs(u(II,jj,kb)) < vel_under) u(II,jj,kb) = 0.0
+      if (abs(v(II,jj,kb)) < vel_under) v(II,jj,kb) = 0.0
     endif
-    u(II,jj,kb) = b1nz_0 * (dz(II,jj,kb)*u0(II,jj,kb) + a_a*u(II,jj,kb-1))
-    v(II,jj,kb) = b1nz_0 * (dz(II,jj,kb)*v0(II,jj,kb) + a_a*v(II,jj,kb-1))
-    if (abs(u(II,jj,kb)) < vel_under) u(II,jj,kb) = 0.0
-    if (abs(v(II,jj,kb)) < vel_under) v(II,jj,kb) = 0.0
-  endif ; endif ; enddo
-  do k=kt_max-1,kt_min,-1 ; do II=iis,iie
-    if ((k >= ks(II,jj)) .and. (k <= ke(II,jj)-1)) then ; if (dt(II,jj) > 0.0) then
-      u(II,jj,k) = u(II,jj,k) + c1(II,jj,k+1)*u(II,jj,k+1)
-      v(II,jj,k) = v(II,jj,k) + c1(II,jj,k+1)*v(II,jj,k+1)
-      if (abs(u(II,jj,k)) < vel_under) u(II,jj,k) = 0.0
-      if (abs(v(II,jj,k)) < vel_under) v(II,jj,k) = 0.0
-      T(II,jj,k) = T(II,jj,k) + c1(II,jj,k+1)*T(II,jj,k+1)
-      Sal(II,jj,k) = Sal(II,jj,k) + c1(II,jj,k+1)*Sal(II,jj,k+1)
-    endif ; endif
-  enddo ; enddo
+  enddo
+  if (kt_max-1 >= kt_min) then
+    do concurrent (jj=1:jje) DO_LOCALITY(local(k))
+      do k=kt_max-1,kt_min,-1
+        do concurrent (II=1:iie, (k >= ks(II,jj)) .and. (k <= ke(II,jj)-1)) ; if (dt(II,jj) > 0.0) then
+          u(II,jj,k) = u(II,jj,k) + c1(II,jj,k+1)*u(II,jj,k+1)
+          v(II,jj,k) = v(II,jj,k) + c1(II,jj,k+1)*v(II,jj,k+1)
+          if (abs(u(II,jj,k)) < vel_under) u(II,jj,k) = 0.0
+          if (abs(v(II,jj,k)) < vel_under) v(II,jj,k) = 0.0
+          T(II,jj,k) = T(II,jj,k) + c1(II,jj,k+1)*T(II,jj,k+1)
+          Sal(II,jj,k) = Sal(II,jj,k) + c1(II,jj,k+1)*Sal(II,jj,k+1)
+        endif ; enddo
+      enddo
+    enddo
+  endif
 
   ! Columns with dt <= 0.0 are copied without mixing.
-  do k=1,nz_copy ; do II=iis,iie
-    if (ks(II,jj) <= ke(II,jj)) then ; if (k <= nzc(II,jj)) then ; if (.not.(dt(II,jj) > 0.0)) then
+  do concurrent (k=1:nz_copy, jj=1:jje, II=1:iie, ks(II,jj) <= ke(II,jj))
+    if (k <= nzc(II,jj)) then ; if (.not.(dt(II,jj) > 0.0)) then
       u(II,jj,k) = u0(II,jj,k) ; v(II,jj,k) = v0(II,jj,k)
       T(II,jj,k) = T0(II,jj,k) ; Sal(II,jj,k) = S0(II,jj,k)
       if (abs(u(II,jj,k)) < vel_under) u(II,jj,k) = 0.0
       if (abs(v(II,jj,k)) < vel_under) v(II,jj,k) = 0.0
-    endif ; endif ; endif
-  enddo ; enddo
+    endif ; endif
+  enddo
 
   ! Store the squared shear and the buoyancy frequency at interfaces
-  do II=iis,iie ; if (ks(II,jj) <= ke(II,jj)) then
+  do concurrent (jj=1:jje, II=1:iie, ks(II,jj) <= ke(II,jj)) DO_LOCALITY(local(k, kb, nz))
     k = ks(II,jj) ; kb = ke(II,jj) ; nz = nzc(II,jj)
     S2(II,jj,1) = 0.0 ; S2(II,jj,nz+1) = 0.0
     if (k > 1) &
       S2(II,jj,k) = (((u(II,jj,k)-u0(II,jj,k-1))**2) + ((v(II,jj,k)-v0(II,jj,k-1))**2)) * &
-                    (US%L_to_Z*I_dz_int(II,jj,k))**2
+                    (L_to_Z*I_dz_int(II,jj,k))**2
     if (kb<nz) &
       S2(II,jj,kb+1) = (((u0(II,jj,kb+1)-u(II,jj,kb))**2) + ((v0(II,jj,kb+1)-v(II,jj,kb))**2)) * &
-                       (US%L_to_Z*I_dz_int(II,jj,kb+1))**2
+                       (L_to_Z*I_dz_int(II,jj,kb+1))**2
 
     N2(II,jj,1) = 0.0 ; N2(II,jj,nz+1) = 0.0
     if (k > 1) &
@@ -2179,15 +2188,17 @@ pure subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc
       N2(II,jj,kb+1) = max(0.0, I_dz_int(II,jj,kb+1) * &
         (dbuoy_dT(II,jj,kb+1) * (T(II,jj,kb)-T0(II,jj,kb+1)) + &
          dbuoy_dS(II,jj,kb+1) * (Sal(II,jj,kb)-S0(II,jj,kb+1))))
-  endif ; enddo
-  do K=k_min+1,k_max ; do II=iis,iie ; if ((K >= ks(II,jj)+1) .and. (K <= ke(II,jj))) then
-    S2(II,jj,K) = (((u(II,jj,k)-u(II,jj,k-1))**2) + ((v(II,jj,k)-v(II,jj,k-1))**2)) * &
-                  (US%L_to_Z*I_dz_int(II,jj,K))**2
-    N2(II,jj,K) = max(0.0, I_dz_int(II,jj,K) * &
-      (dbuoy_dT(II,jj,K) * (T(II,jj,k-1)-T(II,jj,k)) + dbuoy_dS(II,jj,K) * (Sal(II,jj,k-1)-Sal(II,jj,k))))
-  endif ; enddo ; enddo
+  enddo
+  if (k_min+1 <= k_max) then
+    do concurrent (K=k_min+1:k_max, jj=1:jje, II=1:iie, (K >= ks(II,jj)+1) .and. (K <= ke(II,jj)))
+      S2(II,jj,K) = (((u(II,jj,k)-u(II,jj,k-1))**2) + ((v(II,jj,k)-v(II,jj,k-1))**2)) * &
+                    (L_to_Z*I_dz_int(II,jj,K))**2
+      N2(II,jj,K) = max(0.0, I_dz_int(II,jj,K) * &
+        (dbuoy_dT(II,jj,K) * (T(II,jj,k-1)-T(II,jj,k)) + dbuoy_dS(II,jj,K) * (Sal(II,jj,k-1)-Sal(II,jj,k))))
+    enddo
+  endif
 
-end subroutine calculate_projected_state_segment
+end subroutine calculate_projected_state_block
 
 !> This subroutine calculates new, consistent estimates of TKE and kappa for the columns of a segment
 !! of a row of a block.  It steps through the levels and the iterations of all of the columns of the
