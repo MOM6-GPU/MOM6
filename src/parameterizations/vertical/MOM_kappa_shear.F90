@@ -1513,13 +1513,17 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   real :: FRi_curvature ! A copy of CS%FRi_curvature [nondim]
   real :: kappa_tol_err ! A copy of CS%kappa_tol_err [nondim]
   logical :: restrictive_tol_check ! A copy of CS%restrictive_tolerance_check
+  real :: H_to_Z        ! A copy of GV%H_to_Z [Z H-1 ~> 1 or m3 kg-1]
+  logical :: Boussinesq ! A copy of GV%Boussinesq
   logical :: any_col    ! True if any column of the block is worked on in the next step
+  logical :: row_any    ! True if any column of a row is worked on in the next step
   integer :: dt_refinements ! The number of 2-fold refinements that will be used
                            ! to estimate the maximum permitted time step.  I.e.,
                            ! the resolution is 1/2^dt_refinements.
   integer :: max_KS_it  ! A copy of CS%max_KS_it
-  integer :: nz_max     ! The largest number of layers of the columns worked on
-  integer :: k_lo, k_hi ! The range of interfaces worked on by any column of the block in a loop
+  integer :: nz_max     ! The largest number of layers of the columns of a row that are worked on
+  integer :: k_lo, k_hi ! The range of interfaces worked on by any column of a row in a loop
+  integer :: nk         ! A copy of GV%ke
   integer :: II, jj, k, nz, itt, itt_dt
 
   if ((iie < 1) .or. (jje < 1)) return
@@ -1541,6 +1545,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   Shearmix_rate = CS%Shearmix_rate ; FRi_curvature = CS%FRi_curvature
   kappa_tol_err = CS%kappa_tol_err ; restrictive_tol_check = CS%restrictive_tolerance_check
   max_KS_it = CS%max_KS_it
+  Boussinesq = GV%Boussinesq ; H_to_Z = GV%H_to_Z ; nk = GV%ke
 
   I_lz_rescale_sqr = 1.0 ; if (CS%lz_rescale > 0) I_lz_rescale_sqr = 1/(CS%lz_rescale*CS%lz_rescale)
 
@@ -1554,32 +1559,31 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   tol2 = 2.0*CS%kappa_tol_err
   dt_refinements = 5 ! Selected so that 1/2^dt_refinements < 1-tol_dksrc_low
 
-  nz_max = 0
-  do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(reduce(max: nz_max))
-    active(II,jj) = do_col(II,jj)
-    if (do_col(II,jj)) nz_max = max(nz_max, nzc(II,jj))
-  enddo
+  ! The set-up for the iterations, which is done for each row of the block.
+  do concurrent (jj=1:jje) DO_LOCALITY(local(K, nz_max))
+    nz_max = 0
+    do concurrent (II=1:iie) DO_LOCALITY(reduce(max: nz_max))
+      active(II,jj) = do_col(II,jj)
+      if (do_col(II,jj)) nz_max = max(nz_max, nzc(II,jj))
+    enddo
 
-  ! Set up Idz as the inverse of layer thicknesses.
-  do concurrent (k=1:nz_max, jj=1:jje, II=1:iie, do_col(II,jj)) ; if (k <= nzc(II,jj)) then
-    Idz(II,jj,k) = 1.0 / dz_lay(II,jj,k)
-  endif ; enddo
+    ! Set up Idz as the inverse of layer thicknesses.
+    do concurrent (k=1:nz_max, II=1:iie, do_col(II,jj)) ; if (k <= nzc(II,jj)) then
+      Idz(II,jj,k) = 1.0 / dz_lay(II,jj,k)
+    endif ; enddo
 
-  do concurrent (jj=1:jje, II=1:iie, do_col(II,jj))
-    dist_from_top(II,jj,1) = 0.0 ; h_from_top(II,jj,1) = 0.0
-  enddo
-  do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+    do concurrent (II=1:iie, do_col(II,jj))
+      dist_from_top(II,jj,1) = 0.0 ; h_from_top(II,jj,1) = 0.0
+    enddo
     do K=2,nz_max ; do concurrent (II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)) then
       dist_from_top(II,jj,K) = dist_from_top(II,jj,K-1) + dz_lay(II,jj,K-1)
       h_from_top(II,jj,K) = h_from_top(II,jj,K-1) + hlay(II,jj,K-1)
     endif ; enddo ; enddo
-  enddo
 
-  ! Find the inverse of the squared distances from the boundaries.
-  do concurrent (jj=1:jje, II=1:iie, do_col(II,jj))
-    dist_from_bot(II,jj) = 0.0 ; h_from_bot(II,jj) = 0.0
-  enddo
-  do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+    ! Find the inverse of the squared distances from the boundaries.
+    do concurrent (II=1:iie, do_col(II,jj))
+      dist_from_bot(II,jj) = 0.0 ; h_from_bot(II,jj) = 0.0
+    enddo
     do K=nz_max,2,-1 ; do concurrent (II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)) then
       dist_from_bot(II,jj) = dist_from_bot(II,jj) + dz_lay(II,jj,K)
       h_from_bot(II,jj) = h_from_bot(II,jj) + hlay(II,jj,K)
@@ -1591,19 +1595,17 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       ! reduce the distance by a factor of "lz_rescale"
       I_L2_bdry(II,jj,K) = I_lz_rescale_sqr*I_L2_bdry(II,jj,K)
     endif ; enddo ; enddo
-  enddo
 
-  ! This uses half the harmonic mean of thicknesses to provide two estimates
-  ! of the boundary between cells, and the inverse of the harmonic mean to
-  ! weight the two estimates.  The net effect is that interfaces around thin
-  ! layers have thin cells, and the total thickness adds up properly.
-  ! The top- and bottom- interfaces have zero thickness, consistent with
-  ! adding additional zero thickness layers.
-  do concurrent (jj=1:jje, II=1:iie, do_col(II,jj))
-    h_Int(II,jj,1) = 0.0 ; h_Int(II,jj,2) = hlay(II,jj,1)
-    dz_Int(II,jj,1) = 0.0 ; dz_Int(II,jj,2) = dz_lay(II,jj,1)
-  enddo
-  do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+    ! This uses half the harmonic mean of thicknesses to provide two estimates
+    ! of the boundary between cells, and the inverse of the harmonic mean to
+    ! weight the two estimates.  The net effect is that interfaces around thin
+    ! layers have thin cells, and the total thickness adds up properly.
+    ! The top- and bottom- interfaces have zero thickness, consistent with
+    ! adding additional zero thickness layers.
+    do concurrent (II=1:iie, do_col(II,jj))
+      h_Int(II,jj,1) = 0.0 ; h_Int(II,jj,2) = hlay(II,jj,1)
+      dz_Int(II,jj,1) = 0.0 ; dz_Int(II,jj,2) = dz_lay(II,jj,1)
+    enddo
     do K=2,nz_max-1
       do concurrent (II=1:iie, do_col(II,jj)) DO_LOCALITY(local(Norm, wt_a, wt_b)) ; if (K <= nzc(II,jj)-1) then
         Norm = 1.0 / (hlay(II,jj,K)*(hlay(II,jj,K-1)+hlay(II,jj,K+1)) + 2.0*hlay(II,jj,K-1)*hlay(II,jj,K+1))
@@ -1615,26 +1617,24 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
         dz_Int(II,jj,K+1) = dz_lay(II,jj,K) * wt_b
       endif ; enddo
     enddo
-  enddo
-  do concurrent (jj=1:jje, II=1:iie, do_col(II,jj)) DO_LOCALITY(local(nz))
-    nz = nzc(II,jj)
-    h_Int(II,jj,nz) = h_Int(II,jj,nz) + hlay(II,jj,nz) ; h_Int(II,jj,nz+1) = 0.0
-    dz_Int(II,jj,nz) = dz_Int(II,jj,nz) + dz_lay(II,jj,nz) ; dz_Int(II,jj,nz+1) = 0.0
-  enddo
-
-  if (GV%Boussinesq) then
-    do concurrent (K=1:nz_max+1, jj=1:jje, II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
-      dz_h_Int(II,jj,K) = GV%H_to_Z
-    endif ; enddo
-  else
-    ! Find an effective average specific volume around an interface.
-    do concurrent (K=1:nz_max+1, jj=1:jje, II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
-      dz_h_Int(II,jj,K) = 0.0
-    endif ; enddo
-    do concurrent (jj=1:jje, II=1:iie, do_col(II,jj))
-      if (hlay(II,jj,1) > 0.0) dz_h_Int(II,jj,1) = dz_lay(II,jj,1) / hlay(II,jj,1)
+    do concurrent (II=1:iie, do_col(II,jj)) DO_LOCALITY(local(nz))
+      nz = nzc(II,jj)
+      h_Int(II,jj,nz) = h_Int(II,jj,nz) + hlay(II,jj,nz) ; h_Int(II,jj,nz+1) = 0.0
+      dz_Int(II,jj,nz) = dz_Int(II,jj,nz) + dz_lay(II,jj,nz) ; dz_Int(II,jj,nz+1) = 0.0
     enddo
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+
+    if (Boussinesq) then
+      do concurrent (K=1:nz_max+1, II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
+        dz_h_Int(II,jj,K) = H_to_Z
+      endif ; enddo
+    else
+      ! Find an effective average specific volume around an interface.
+      do concurrent (K=1:nz_max+1, II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
+        dz_h_Int(II,jj,K) = 0.0
+      endif ; enddo
+      do concurrent (II=1:iie, do_col(II,jj))
+        if (hlay(II,jj,1) > 0.0) dz_h_Int(II,jj,1) = dz_lay(II,jj,1) / hlay(II,jj,1)
+      enddo
       do K=2,nz_max+1 ; do concurrent (II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
         if (h_Int(II,jj,K) > 0.0) then
           dz_h_Int(II,jj,K) = dz_Int(II,jj,K) / h_Int(II,jj,K)
@@ -1642,42 +1642,53 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
           dz_h_Int(II,jj,K) = dz_h_Int(II,jj,K-1)
         endif
       endif ; enddo ; enddo
-    enddo
-  endif
+    endif
 
-  ! This call just calculates N2 and S2.
-  do concurrent (jj=1:jje, II=1:iie, do_col(II,jj))
-    dt_cps(II,jj) = 0.0
+    ! The next call just calculates N2 and S2.
+    do concurrent (II=1:iie, do_col(II,jj))
+      dt_cps(II,jj) = 0.0
+    enddo
   enddo
+
   call calculate_projected_state_block(kappa, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, dbuoy_dT, dbuoy_dS, &
                    CS%vel_underflow, u, v, T, Sal, N2, S2, do_col, c1, a_b, d1, ks_c, ke_c, &
                    GV, US, nib, njb, iie, jje, ks_kappa, ke_kappa, .false.)
-  do concurrent (K=1:nz_max+1, jj=1:jje, II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
-    N2_init(II,jj,K) = N2(II,jj,K)
-    S2_init(II,jj,K) = S2(II,jj,K)
-  endif ; enddo
+
+  any_col = .false.
+  do concurrent (jj=1:jje) DO_LOCALITY(local(nz_max, row_any) reduce(.or.: any_col))
+    nz_max = 0
+    do concurrent (II=1:iie, do_col(II,jj)) DO_LOCALITY(reduce(max: nz_max))
+      nz_max = max(nz_max, nzc(II,jj))
+    enddo
+    do concurrent (K=1:nz_max+1, II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
+      N2_init(II,jj,K) = N2(II,jj,K)
+      S2_init(II,jj,K) = S2(II,jj,K)
+    endif ; enddo
 
 ! ----------------------------------------------------
 ! Iterate
 ! ----------------------------------------------------
-  do concurrent (jj=1:jje, II=1:iie, do_col(II,jj))
-    dt_rem(II,jj) = dt
+    do concurrent (II=1:iie, do_col(II,jj))
+      dt_rem(II,jj) = dt
+    enddo
+    do concurrent (K=1:nz_max+1, II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
+      K_Q(II,jj,K) = 0.0
+      kappa_avg(II,jj,K) = 0.0 ; tke_avg(II,jj,K) = 0.0
+      N2_mean(II,jj,K) = 0.0 ; S2_mean(II,jj,K) = 0.0
+      local_src_avg(II,jj,K) = 0.0
+      ! Use the grid spacings to scale errors in the source.
+      if ( h_Int(II,jj,K) > 0.0 ) &
+        local_src_avg(II,jj,K) = 0.1 * k0dt * I_dz_int(II,jj,K) / h_Int(II,jj,K)
+    endif ; enddo
+    ! Whether any column will be worked on in the first iteration
+    row_any = .false.
+    do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: row_any))
+      row_any = row_any .or. active(II,jj)
+    enddo
+    any_col = any_col .or. row_any
   enddo
-  do concurrent (K=1:nz_max+1, jj=1:jje, II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
-    K_Q(II,jj,K) = 0.0
-    kappa_avg(II,jj,K) = 0.0 ; tke_avg(II,jj,K) = 0.0
-    N2_mean(II,jj,K) = 0.0 ; S2_mean(II,jj,K) = 0.0
-    local_src_avg(II,jj,K) = 0.0
-    ! Use the grid spacings to scale errors in the source.
-    if ( h_Int(II,jj,K) > 0.0 ) &
-      local_src_avg(II,jj,K) = 0.1 * k0dt * I_dz_int(II,jj,K) / h_Int(II,jj,K)
-  endif ; enddo
 
   do itt=1,max_KS_it
-    any_col = .false.
-    do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(reduce(.or.: any_col))
-      any_col = any_col .or. active(II,jj)
-    enddo
     if (.not.any_col) exit
 
 ! ----------------------------------------------------
@@ -1690,70 +1701,81 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
                 ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, check_Newton, iterating, &
                 going, nib, njb, iie, jje, kappa_src, local_src, .true.)
 
-    ! Determine the range of non-zero values of kappa_out.
-    do concurrent (jj=1:jje, II=1:iie)
-      going(II,jj) = active(II,jj)
-      if (active(II,jj)) then
-        ks_kappa(II,jj) = GV%ke+1 ; ke_kappa(II,jj) = 0
-      endif
-    enddo
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_col))
+    any_col = .false.
+    do concurrent (jj=1:jje) DO_LOCALITY(local(K, nz_max, k_hi, row_any) reduce(.or.: any_col))
+      nz_max = 0
+      do concurrent (II=1:iie, do_col(II,jj)) DO_LOCALITY(reduce(max: nz_max))
+        nz_max = max(nz_max, nzc(II,jj))
+      enddo
+      ! Determine the range of non-zero values of kappa_out.
+      do concurrent (II=1:iie)
+        going(II,jj) = active(II,jj)
+        if (active(II,jj)) then
+          ks_kappa(II,jj) = nk+1 ; ke_kappa(II,jj) = 0
+        endif
+      enddo
       do K=2,nz_max
-        any_col = .false.
-        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_col))
-          any_col = any_col .or. going(II,jj)
+        row_any = .false.
+        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: row_any))
+          row_any = row_any .or. going(II,jj)
         enddo
-        if (.not.any_col) cycle
+        if (.not.row_any) cycle
         do concurrent (II=1:iie, going(II,jj)) ; if (K <= nzc(II,jj)) then
           if (kappa_out(II,jj,K) > 0.0) then
             ks_kappa(II,jj) = K ; going(II,jj) = .false.
           endif
         endif ; enddo
       enddo
-    enddo
-    k_hi = 0
-    do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(reduce(max: k_hi))
-      going(II,jj) = .false.
-      if (active(II,jj)) going(II,jj) = (ks_kappa(II,jj) <= nzc(II,jj))
-      if (going(II,jj)) k_hi = max(k_hi, nzc(II,jj))
-    enddo
-    do concurrent (jj=1:jje) DO_LOCALITY(local(k, any_col))
+      k_hi = 0
+      do concurrent (II=1:iie) DO_LOCALITY(reduce(max: k_hi))
+        going(II,jj) = .false.
+        if (active(II,jj)) going(II,jj) = (ks_kappa(II,jj) <= nzc(II,jj))
+        if (going(II,jj)) k_hi = max(k_hi, nzc(II,jj))
+      enddo
       do k=k_hi,2,-1
-        any_col = .false.
-        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_col))
-          any_col = any_col .or. going(II,jj)
+        row_any = .false.
+        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: row_any))
+          row_any = row_any .or. going(II,jj)
         enddo
-        if (.not.any_col) cycle
+        if (.not.row_any) cycle
         do concurrent (II=1:iie, going(II,jj) .and. (k >= ks_kappa(II,jj))) ; if (k <= nzc(II,jj)) then
           if (kappa_out(II,jj,K) > 0.0) then
             ke_kappa(II,jj) = K ; going(II,jj) = .false.
           endif
         endif ; enddo
       enddo
-    enddo
-    do concurrent (jj=1:jje, II=1:iie, active(II,jj))
-      if (ke_kappa(II,jj) == nzc(II,jj)) kappa_out(II,jj,nzc(II,jj)+1) = 0.0
-    enddo
+      do concurrent (II=1:iie, active(II,jj))
+        if (ke_kappa(II,jj) == nzc(II,jj)) kappa_out(II,jj,nzc(II,jj)+1) = 0.0
+      enddo
 
-    ! Determine how long to use this value of kappa (dt_now).
-    do concurrent (jj=1:jje, II=1:iie)
-      limit_dt(II,jj) = .false.
-      if (active(II,jj)) then
-        if ((ke_kappa(II,jj) < ks_kappa(II,jj)) .or. (itt==max_KS_it)) then
-          dt_now(II,jj) = dt_rem(II,jj)
-        else
-          ! Limit dt_now so that |k_src(k)-kappa_src(k)| < tol * local_src(k)
-          limit_dt(II,jj) = .true.
-          dt_test(II,jj) = dt_rem(II,jj)
+      ! Determine how long to use this value of kappa (dt_now).
+      do concurrent (II=1:iie)
+        limit_dt(II,jj) = .false.
+        if (active(II,jj)) then
+          if ((ke_kappa(II,jj) < ks_kappa(II,jj)) .or. (itt==max_KS_it)) then
+            dt_now(II,jj) = dt_rem(II,jj)
+          else
+            ! Limit dt_now so that |k_src(k)-kappa_src(k)| < tol * local_src(k)
+            limit_dt(II,jj) = .true.
+            dt_test(II,jj) = dt_rem(II,jj)
+          endif
         endif
-      endif
-      searching(II,jj) = limit_dt(II,jj)
+        searching(II,jj) = limit_dt(II,jj)
+      enddo
+      do concurrent (K=2:nz_max, II=1:iie, limit_dt(II,jj)) ; if (K <= nzc(II,jj)) then
+        tol_max(II,jj,K) = kappa_src(II,jj,K) + tol_dksrc * local_src(II,jj,K)
+        tol_min(II,jj,K) = kappa_src(II,jj,K) - tol_dksrc_low * local_src(II,jj,K)
+        tol_chg(II,jj,K) = tol2 * local_src_avg(II,jj,K)
+      endif ; enddo
+
+      ! The time step to test first, and whether any column of the block is searching for one
+      row_any = .false.
+      do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: row_any))
+        if (searching(II,jj)) dt_cps(II,jj) = 0.5*dt_test(II,jj)
+        row_any = row_any .or. searching(II,jj)
+      enddo
+      any_col = any_col .or. row_any
     enddo
-    do concurrent (K=2:nz_max, jj=1:jje, II=1:iie, limit_dt(II,jj)) ; if (K <= nzc(II,jj)) then
-      tol_max(II,jj,K) = kappa_src(II,jj,K) + tol_dksrc * local_src(II,jj,K)
-      tol_min(II,jj,K) = kappa_src(II,jj,K) - tol_dksrc_low * local_src(II,jj,K)
-      tol_chg(II,jj,K) = tol2 * local_src_avg(II,jj,K)
-    endif ; enddo
 
     do itt_dt=1,(max_KS_it+1-itt)/2
       !   The maximum number of times that the time-step is halved in
@@ -1763,33 +1785,33 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       ! timestep is found long before the minimum is reached, so the
       ! value of max_KS_it may be unimportant, especially if it is large
       ! enough.
-      any_col = .false.
-      do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(reduce(.or.: any_col))
-        if (searching(II,jj)) dt_cps(II,jj) = 0.5*dt_test(II,jj)
-        any_col = any_col .or. searching(II,jj)
-      enddo
       if (.not.any_col) exit
       call calculate_projected_state_block(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
                    dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, searching, &
                    c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_kappa, ke_kappa, .true.)
-      do concurrent (jj=1:jje, II=1:iie)
-        going(II,jj) = searching(II,jj)
-        if (searching(II,jj)) then
-          valid_dt(II,jj) = .true.
-          Idtt(II,jj) = 1.0 / dt_test(II,jj)
-        endif
-      enddo
-      k_lo = nz_max+1 ; k_hi = 0
-      do concurrent (jj=1:jje, II=1:iie, going(II,jj)) DO_LOCALITY(reduce(min: k_lo) reduce(max: k_hi))
-        k_lo = min(k_lo, max(ks_kappa(II,jj)-1,2)) ; k_hi = max(k_hi, min(ke_kappa(II,jj)+1,nzc(II,jj)))
-      enddo
-      do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_col))
+      any_col = .false.
+      do concurrent (jj=1:jje) DO_LOCALITY(local(K, nz_max, k_lo, k_hi, row_any) reduce(.or.: any_col))
+        nz_max = 0
+        do concurrent (II=1:iie, do_col(II,jj)) DO_LOCALITY(reduce(max: nz_max))
+          nz_max = max(nz_max, nzc(II,jj))
+        enddo
+        do concurrent (II=1:iie)
+          going(II,jj) = searching(II,jj)
+          if (searching(II,jj)) then
+            valid_dt(II,jj) = .true.
+            Idtt(II,jj) = 1.0 / dt_test(II,jj)
+          endif
+        enddo
+        k_lo = nz_max+1 ; k_hi = 0
+        do concurrent (II=1:iie, going(II,jj)) DO_LOCALITY(reduce(min: k_lo) reduce(max: k_hi))
+          k_lo = min(k_lo, max(ks_kappa(II,jj)-1,2)) ; k_hi = max(k_hi, min(ke_kappa(II,jj)+1,nzc(II,jj)))
+        enddo
         do K=k_lo,k_hi
-          any_col = .false.
-          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_col))
-            any_col = any_col .or. going(II,jj)
+          row_any = .false.
+          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: row_any))
+            row_any = row_any .or. going(II,jj)
           enddo
-          if (.not.any_col) cycle
+          if (.not.row_any) cycle
           do concurrent (II=1:iie, going(II,jj) .and. (K >= max(ks_kappa(II,jj)-1,2)) .and. &
                                    (K <= ke_kappa(II,jj)+1)) DO_LOCALITY(local(K_src_test))
             if (K <= nzc(II,jj)) then
@@ -1815,56 +1837,72 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
             endif
           enddo
         enddo
-      enddo
 
-      do concurrent (jj=1:jje, II=1:iie, searching(II,jj))
-        if (valid_dt(II,jj)) then
-          searching(II,jj) = .false.
-        else
-          dt_test(II,jj) = 0.5*dt_test(II,jj)
-        endif
+        do concurrent (II=1:iie, searching(II,jj))
+          if (valid_dt(II,jj)) then
+            searching(II,jj) = .false.
+          else
+            dt_test(II,jj) = 0.5*dt_test(II,jj)
+          endif
+        enddo
+
+        ! The time step to test next, and whether any column of the block is still searching for one
+        row_any = .false.
+        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: row_any))
+          if (searching(II,jj)) dt_cps(II,jj) = 0.5*dt_test(II,jj)
+          row_any = row_any .or. searching(II,jj)
+        enddo
+        any_col = any_col .or. row_any
       enddo
     enddo
-    do concurrent (jj=1:jje, II=1:iie)
-      refining(II,jj) = .false.
-      if (limit_dt(II,jj)) then
-        if ((dt_test(II,jj) < dt_rem(II,jj)) .and. valid_dt(II,jj)) then
-          dt_inc(II,jj) = 0.5*dt_test(II,jj)
-          refining(II,jj) = .true.
-        else
-          dt_inc(II,jj) = 0.0
-        endif
-      endif
-    enddo
+
     any_col = .false.
-    do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(reduce(.or.: any_col))
-      any_col = any_col .or. refining(II,jj)
+    do concurrent (jj=1:jje) DO_LOCALITY(local(row_any) reduce(.or.: any_col))
+      do concurrent (II=1:iie)
+        refining(II,jj) = .false.
+        if (limit_dt(II,jj)) then
+          if ((dt_test(II,jj) < dt_rem(II,jj)) .and. valid_dt(II,jj)) then
+            dt_inc(II,jj) = 0.5*dt_test(II,jj)
+            refining(II,jj) = .true.
+          else
+            dt_inc(II,jj) = 0.0
+          endif
+        endif
+      enddo
+      ! The time step to test first in the refinement
+      row_any = .false.
+      do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: row_any))
+        if (refining(II,jj)) dt_cps(II,jj) = 0.5*(dt_test(II,jj)+dt_inc(II,jj))
+        row_any = row_any .or. refining(II,jj)
+      enddo
+      any_col = any_col .or. row_any
     enddo
     if (any_col) then ; do itt_dt=1,dt_refinements
-      do concurrent (jj=1:jje, II=1:iie, refining(II,jj))
-        dt_cps(II,jj) = 0.5*(dt_test(II,jj)+dt_inc(II,jj))
-      enddo
       call calculate_projected_state_block(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
                    dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, refining, &
                    c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_kappa, ke_kappa, .true.)
-      do concurrent (jj=1:jje, II=1:iie)
-        going(II,jj) = refining(II,jj)
-        if (refining(II,jj)) then
-          valid_dt(II,jj) = .true.
-          Idtt(II,jj) = 1.0 / (dt_test(II,jj)+dt_inc(II,jj))
-        endif
-      enddo
-      k_lo = nz_max+1 ; k_hi = 0
-      do concurrent (jj=1:jje, II=1:iie, going(II,jj)) DO_LOCALITY(reduce(min: k_lo) reduce(max: k_hi))
-        k_lo = min(k_lo, max(ks_kappa(II,jj)-1,2)) ; k_hi = max(k_hi, min(ke_kappa(II,jj)+1,nzc(II,jj)))
-      enddo
-      do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_col))
+      do concurrent (jj=1:jje) DO_LOCALITY(local(K, nz_max, k_lo, k_hi, row_any))
+        nz_max = 0
+        do concurrent (II=1:iie, do_col(II,jj)) DO_LOCALITY(reduce(max: nz_max))
+          nz_max = max(nz_max, nzc(II,jj))
+        enddo
+        do concurrent (II=1:iie)
+          going(II,jj) = refining(II,jj)
+          if (refining(II,jj)) then
+            valid_dt(II,jj) = .true.
+            Idtt(II,jj) = 1.0 / (dt_test(II,jj)+dt_inc(II,jj))
+          endif
+        enddo
+        k_lo = nz_max+1 ; k_hi = 0
+        do concurrent (II=1:iie, going(II,jj)) DO_LOCALITY(reduce(min: k_lo) reduce(max: k_hi))
+          k_lo = min(k_lo, max(ks_kappa(II,jj)-1,2)) ; k_hi = max(k_hi, min(ke_kappa(II,jj)+1,nzc(II,jj)))
+        enddo
         do K=k_lo,k_hi
-          any_col = .false.
-          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_col))
-            any_col = any_col .or. going(II,jj)
+          row_any = .false.
+          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: row_any))
+            row_any = row_any .or. going(II,jj)
           enddo
-          if (.not.any_col) cycle
+          if (.not.row_any) cycle
           do concurrent (II=1:iie, going(II,jj) .and. (K >= max(ks_kappa(II,jj)-1,2)) .and. &
                                    (K <= ke_kappa(II,jj)+1)) DO_LOCALITY(local(K_src_test))
             if (K <= nzc(II,jj)) then
@@ -1883,60 +1921,73 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
             endif
           enddo
         enddo
-      enddo
 
-      do concurrent (jj=1:jje, II=1:iie, refining(II,jj))
-        if (valid_dt(II,jj)) dt_test(II,jj) = dt_test(II,jj) + dt_inc(II,jj)
-        dt_inc(II,jj) = 0.5*dt_inc(II,jj)
+        do concurrent (II=1:iie, refining(II,jj))
+          if (valid_dt(II,jj)) dt_test(II,jj) = dt_test(II,jj) + dt_inc(II,jj)
+          dt_inc(II,jj) = 0.5*dt_inc(II,jj)
+          ! The time step to test next
+          dt_cps(II,jj) = 0.5*(dt_test(II,jj)+dt_inc(II,jj))
+        enddo
       enddo
     enddo ; endif
 
-    do concurrent (jj=1:jje, II=1:iie, limit_dt(II,jj))
-      dt_now(II,jj) = min(dt_test(II,jj)*(1.0+kappa_tol_err)+dt_inc(II,jj), dt_rem(II,jj))
-    enddo
-    do concurrent (K=2:nz_max, jj=1:jje, II=1:iie, limit_dt(II,jj)) ; if (K <= nzc(II,jj)) then
-      local_src_avg(II,jj,K) = local_src_avg(II,jj,K) + dt_now(II,jj) * local_src(II,jj,K)
-    endif ; enddo
+    do concurrent (jj=1:jje) DO_LOCALITY(local(K, nz_max, k_hi))
+      nz_max = 0
+      do concurrent (II=1:iie, do_col(II,jj)) DO_LOCALITY(reduce(max: nz_max))
+        nz_max = max(nz_max, nzc(II,jj))
+      enddo
+      do concurrent (II=1:iie, limit_dt(II,jj))
+        dt_now(II,jj) = min(dt_test(II,jj)*(1.0+kappa_tol_err)+dt_inc(II,jj), dt_rem(II,jj))
+      enddo
+      do concurrent (K=2:nz_max, II=1:iie, limit_dt(II,jj)) ; if (K <= nzc(II,jj)) then
+        local_src_avg(II,jj,K) = local_src_avg(II,jj,K) + dt_now(II,jj) * local_src(II,jj,K)
+      endif ; enddo
 
-    ! The state has already been projected forward. Now find new values of kappa.
+      ! The state has already been projected forward. Now find new values of kappa.
 
-    do concurrent (jj=1:jje, II=1:iie)
-      mixing(II,jj) = .false.
-      if (active(II,jj)) mixing(II,jj) = .not.(ke_kappa(II,jj) < ks_kappa(II,jj))
-    enddo
+      do concurrent (II=1:iie)
+        mixing(II,jj) = .false.
+        if (active(II,jj)) mixing(II,jj) = .not.(ke_kappa(II,jj) < ks_kappa(II,jj))
+      enddo
 
-    ! There is no mixing now in the columns without any nonzero kappa, and will not be again.
-    k_hi = 0
-    do concurrent (jj=1:jje, II=1:iie, active(II,jj) .and. .not.mixing(II,jj)) DO_LOCALITY(reduce(max: k_hi))
-      dt_wt(II,jj) = dt_rem(II,jj) / dt ; dt_rem(II,jj) = 0.0
-      k_hi = max(k_hi, nzc(II,jj)+1)
-    enddo
-    do concurrent (K=1:k_hi, jj=1:jje, II=1:iie, active(II,jj) .and. .not.mixing(II,jj))
-      if (K <= nzc(II,jj)+1) then
-        kappa_mid(II,jj,K) = 0.0
-        ! This would be here but does nothing.
-        ! kappa_avg(K) = kappa_avg(K) + kappa_mid(K)*dt_wt
-        tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_wt(II,jj)*tke(II,jj,K)
-      endif
+      ! There is no mixing now in the columns without any nonzero kappa, and will not be again.
+      k_hi = 0
+      do concurrent (II=1:iie, active(II,jj) .and. .not.mixing(II,jj)) DO_LOCALITY(reduce(max: k_hi))
+        dt_wt(II,jj) = dt_rem(II,jj) / dt ; dt_rem(II,jj) = 0.0
+        k_hi = max(k_hi, nzc(II,jj)+1)
+      enddo
+      do concurrent (K=1:k_hi, II=1:iie, active(II,jj) .and. .not.mixing(II,jj))
+        if (K <= nzc(II,jj)+1) then
+          kappa_mid(II,jj,K) = 0.0
+          ! This would be here but does nothing.
+          ! kappa_avg(K) = kappa_avg(K) + kappa_mid(K)*dt_wt
+          tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_wt(II,jj)*tke(II,jj,K)
+        endif
+      enddo
+
+      do concurrent (K=1:nz_max+1, II=1:iie, mixing(II,jj)) ; if (K <= nzc(II,jj)+1) then
+        K_Q_tmp(II,jj,K) = K_Q(II,jj,K)
+      endif ; enddo
     enddo
 
     call calculate_projected_state_block(kappa_out, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
                  dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, mixing, &
                  c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_kappa, ke_kappa, .true.)
 
-    do concurrent (K=1:nz_max+1, jj=1:jje, II=1:iie, mixing(II,jj)) ; if (K <= nzc(II,jj)+1) then
-      K_Q_tmp(II,jj,K) = K_Q(II,jj,K)
-    endif ; enddo
     call find_kappa_tke_block(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
                 K_Q_tmp, tke_pred, kappa_pred, mixing, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, &
                 dKdQ, e1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, &
                 ks_kap_prev, ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, &
                 check_Newton, iterating, going, nib, njb, iie, jje, kappa_src, local_src, .false.)
 
-    do concurrent (jj=1:jje, II=1:iie, mixing(II,jj))
-      ks_kappa(II,jj) = GV%ke+1 ; ke_kappa(II,jj) = 0
-    enddo
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+    do concurrent (jj=1:jje) DO_LOCALITY(local(K, nz_max))
+      nz_max = 0
+      do concurrent (II=1:iie, do_col(II,jj)) DO_LOCALITY(reduce(max: nz_max))
+        nz_max = max(nz_max, nzc(II,jj))
+      enddo
+      do concurrent (II=1:iie, mixing(II,jj))
+        ks_kappa(II,jj) = nk+1 ; ke_kappa(II,jj) = 0
+      enddo
       do K=1,nz_max+1 ; do concurrent (II=1:iie, mixing(II,jj)) ; if (K <= nzc(II,jj)+1) then
         kappa_mid(II,jj,K) = 0.5*(kappa_out(II,jj,K) + kappa_pred(II,jj,K))
         if ((kappa_mid(II,jj,K) > 0.0) .and. (K<ks_kappa(II,jj))) ks_kappa(II,jj) = K
@@ -1954,29 +2005,44 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
                 ks_kap_prev, ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, &
                 check_Newton, iterating, going, nib, njb, iie, jje, kappa_src, local_src, .false.)
 
-    do concurrent (jj=1:jje, II=1:iie, mixing(II,jj))
-      dt_wt(II,jj) = dt_now(II,jj) / dt ; dt_rem(II,jj) = dt_rem(II,jj) - dt_now(II,jj)
-    enddo
-    do concurrent (K=1:nz_max+1, jj=1:jje, II=1:iie, mixing(II,jj)) ; if (K <= nzc(II,jj)+1) then
-      kappa_mid(II,jj,K) = 0.5*(kappa_out(II,jj,K) + kappa_pred(II,jj,K))
-      kappa_avg(II,jj,K) = kappa_avg(II,jj,K) + kappa_mid(II,jj,K)*dt_wt(II,jj)
-      tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_wt(II,jj)*0.5*(tke_pred(II,jj,K) + tke(II,jj,K))
-      N2_mean(II,jj,K) = N2_mean(II,jj,K) + dt_wt(II,jj)*N2(II,jj,K)
-      S2_mean(II,jj,K) = S2_mean(II,jj,K) + dt_wt(II,jj)*S2(II,jj,K)
-      kappa(II,jj,K) = kappa_pred(II,jj,K) ! First guess for the next iteration.
-    endif ; enddo
+    do concurrent (jj=1:jje) DO_LOCALITY(local(K, nz_max))
+      nz_max = 0
+      do concurrent (II=1:iie, do_col(II,jj)) DO_LOCALITY(reduce(max: nz_max))
+        nz_max = max(nz_max, nzc(II,jj))
+      enddo
+      do concurrent (II=1:iie, mixing(II,jj))
+        dt_wt(II,jj) = dt_now(II,jj) / dt ; dt_rem(II,jj) = dt_rem(II,jj) - dt_now(II,jj)
+      enddo
+      do concurrent (K=1:nz_max+1, II=1:iie, mixing(II,jj)) ; if (K <= nzc(II,jj)+1) then
+        kappa_mid(II,jj,K) = 0.5*(kappa_out(II,jj,K) + kappa_pred(II,jj,K))
+        kappa_avg(II,jj,K) = kappa_avg(II,jj,K) + kappa_mid(II,jj,K)*dt_wt(II,jj)
+        tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_wt(II,jj)*0.5*(tke_pred(II,jj,K) + tke(II,jj,K))
+        N2_mean(II,jj,K) = N2_mean(II,jj,K) + dt_wt(II,jj)*N2(II,jj,K)
+        S2_mean(II,jj,K) = S2_mean(II,jj,K) + dt_wt(II,jj)*S2(II,jj,K)
+        kappa(II,jj,K) = kappa_pred(II,jj,K) ! First guess for the next iteration.
+      endif ; enddo
 
-    ! Update the values of u, v, T, Sal, N2, and S2 for the next iteration.
-    do concurrent (jj=1:jje, II=1:iie)
-      use_col(II,jj) = .false.
-      if (active(II,jj)) use_col(II,jj) = (dt_rem(II,jj) > 0.0)
+      ! Update the values of u, v, T, Sal, N2, and S2 for the next iteration.
+      do concurrent (II=1:iie)
+        use_col(II,jj) = .false.
+        if (active(II,jj)) use_col(II,jj) = (dt_rem(II,jj) > 0.0)
+      enddo
     enddo
     call calculate_projected_state_block(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
                  dbuoy_dT, dbuoy_dS, CS%vel_underflow, u, v, T, Sal, N2, S2, use_col, &
                  c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_kappa, ke_kappa, .false.)
 
-    do concurrent (jj=1:jje, II=1:iie, active(II,jj))
-      if (dt_rem(II,jj) <= 0.0) active(II,jj) = .false.
+    ! Whether any column will be worked on in the next iteration
+    any_col = .false.
+    do concurrent (jj=1:jje) DO_LOCALITY(local(row_any) reduce(.or.: any_col))
+      do concurrent (II=1:iie, active(II,jj))
+        if (dt_rem(II,jj) <= 0.0) active(II,jj) = .false.
+      enddo
+      row_any = .false.
+      do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: row_any))
+        row_any = row_any .or. active(II,jj)
+      enddo
+      any_col = any_col .or. row_any
     enddo
   enddo ! end itt loop
 
