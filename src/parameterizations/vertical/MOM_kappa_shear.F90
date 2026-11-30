@@ -1651,7 +1651,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   enddo
   call calculate_projected_state_block(kappa, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, dbuoy_dT, dbuoy_dS, &
                    CS%vel_underflow, u, v, T, Sal, N2, S2, do_col, c1, a_b, d1, ks_c, ke_c, &
-                   GV, US, nib, njb, iie, jje)
+                   GV, US, nib, njb, iie, jje, ks_kappa, ke_kappa, .false.)
   do concurrent (K=1:nz_max+1, jj=1:jje, II=1:iie, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
     N2_init(II,jj,K) = N2(II,jj,K)
     S2_init(II,jj,K) = S2(II,jj,K)
@@ -1771,7 +1771,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       if (.not.any_col) exit
       call calculate_projected_state_block(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
                    dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, searching, &
-                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_int=ks_kappa, ke_int=ke_kappa)
+                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_kappa, ke_kappa, .true.)
       do concurrent (jj=1:jje, II=1:iie)
         going(II,jj) = searching(II,jj)
         if (searching(II,jj)) then
@@ -1846,7 +1846,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       enddo
       call calculate_projected_state_block(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
                    dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, refining, &
-                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_int=ks_kappa, ke_int=ke_kappa)
+                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_kappa, ke_kappa, .true.)
       do concurrent (jj=1:jje, II=1:iie)
         going(II,jj) = refining(II,jj)
         if (refining(II,jj)) then
@@ -1922,7 +1922,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 
     call calculate_projected_state_block(kappa_out, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
                  dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, mixing, &
-                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_int=ks_kappa, ke_int=ke_kappa)
+                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_kappa, ke_kappa, .true.)
 
     do concurrent (K=1:nz_max+1, jj=1:jje, II=1:iie, mixing(II,jj)) ; if (K <= nzc(II,jj)+1) then
       K_Q_tmp(II,jj,K) = K_Q(II,jj,K)
@@ -1946,7 +1946,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 
     call calculate_projected_state_block(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
                  dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, mixing, &
-                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_int=ks_kappa, ke_int=ke_kappa)
+                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_kappa, ke_kappa, .true.)
 
     call find_kappa_tke_block(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
                 K_Q, tke_pred, kappa_pred, mixing, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, &
@@ -1973,7 +1973,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
     enddo
     call calculate_projected_state_block(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
                  dbuoy_dT, dbuoy_dS, CS%vel_underflow, u, v, T, Sal, N2, S2, use_col, &
-                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje)
+                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie, jje, ks_kappa, ke_kappa, .false.)
 
     do concurrent (jj=1:jje, II=1:iie, active(II,jj))
       if (dt_rem(II,jj) <= 0.0) active(II,jj) = .false.
@@ -1999,7 +1999,7 @@ end subroutine kappa_shear_block
 !! all of the columns together.  It also calculates the projected buoyancy frequency and shear.
 subroutine calculate_projected_state_block(kappa, u0, v0, T0, S0, dt, nzc, dz, I_dz_int, &
                      dbuoy_dT, dbuoy_dS, vel_under, u, v, T, Sal, N2, S2, use_col, c1, a_b, d1, ks, ke, &
-                     GV, US, nib, njb, iie, jje, ks_int, ke_int)
+                     GV, US, nib, njb, iie, jje, ks_int, ke_int, use_int)
   type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
   type(unit_scale_type),   intent(in) :: US  !< A dimensional unit scaling type
   integer, intent(in) :: nib !< The first dimension of the block-sized arrays
@@ -2057,162 +2057,152 @@ subroutine calculate_projected_state_block(kappa, u0, v0, T0, S0, dt, nzc, dz, I
                 intent(inout) :: ks    !< Work space for the topmost layer worked on in each column
   integer, dimension(nib,njb), &
                 intent(inout) :: ke    !< Work space for the bottommost layer worked on in each column
-  integer, dimension(nib,njb), optional, &
-                intent(in)    :: ks_int !< The topmost k-index with a non-zero diffusivity in each column
-  integer, dimension(nib,njb), optional, &
-                intent(in)    :: ke_int !< The bottommost k-index with a non-zero diffusivity in each column
+  integer, dimension(nib,njb), &
+                intent(in)    :: ks_int !< The topmost k-index with a non-zero diffusivity in each column,
+                                        !! used if use_int is true
+  integer, dimension(nib,njb), &
+                intent(in)    :: ke_int !< The bottommost k-index with a non-zero diffusivity in each column,
+                                        !! used if use_int is true
+  logical,      intent(in)    :: use_int !< If true, work only on the layers around the range of interfaces
+                                        !! from ks_int to ke_int in each column
 
   ! Local variables
   real :: a_a        ! A tridiagonal coupling coefficient [H ~> m or kg m-2]
   real :: b1, b1nz_0 ! Tridiagonal variables [H-1 ~> m-1 or m2 kg-1]
   real :: bd1        ! A term in the denominator of b1 [H ~> m or kg m-2]
   real :: L_to_Z     ! A copy of US%L_to_Z, so that kernels do not copy US [Z L-1 ~> nondim]
-  integer :: k_min   ! The smallest value of ks of the columns worked on
-  integer :: k_max   ! The largest value of ke of the columns worked on
-  integer :: kt_min  ! The smallest value of ks of the columns with a tridiagonal solver
-  integer :: kt_max  ! The largest value of ke of the columns with a tridiagonal solver
-  integer :: nz_copy ! The largest number of layers of the columns that are copied without mixing
-  integer :: II, jj, k, kb, nz
+  integer :: k_min   ! The smallest value of ks of the columns of a row that are worked on
+  integer :: k_max   ! The largest value of ke of the columns of a row that are worked on
+  integer :: kt_min  ! The smallest value of ks of the columns of a row with a tridiagonal solver
+  integer :: kt_max  ! The largest value of ke of the columns of a row with a tridiagonal solver
+  integer :: nz_copy ! The largest number of layers of the columns of a row that are copied without mixing
+  integer :: ktop    ! The topmost layer worked on in a column
+  integer :: II, jj, k, kb, nz, nk
 
-  L_to_Z = US%L_to_Z
+  L_to_Z = US%L_to_Z ; nk = GV%ke
 
-  ! Find the range of layers worked on in each column.  A column that is not worked on gets ks > ke.
-  do concurrent (jj=1:jje, II=1:iie)
-    ks(II,jj) = 1 ; ke(II,jj) = 0
-    if (use_col(II,jj)) ke(II,jj) = nzc(II,jj)
-  enddo
-  if (present(ks_int)) then
-    do concurrent (jj=1:jje, II=1:iie, use_col(II,jj))
-      ks(II,jj) = max(ks_int(II,jj)-1,1)
-    enddo
-  endif
-  if (present(ke_int)) then
-    do concurrent (jj=1:jje, II=1:iie, use_col(II,jj))
-      ke(II,jj) = min(ke_int(II,jj),nzc(II,jj))
-    enddo
-  endif
-  k_min = GV%ke+1 ; k_max = 0 ; kt_min = GV%ke+1 ; kt_max = 0 ; nz_copy = 0
-  do concurrent (jj=1:jje, II=1:iie, ks(II,jj) <= ke(II,jj)) &
-      DO_LOCALITY(reduce(min: k_min, kt_min) reduce(max: k_max, kt_max, nz_copy))
-    k_min = min(k_min, ks(II,jj)) ; k_max = max(k_max, ke(II,jj))
-    if (dt(II,jj) > 0.0) then
-      kt_min = min(kt_min, ks(II,jj)) ; kt_max = max(kt_max, ke(II,jj))
-    else
-      nz_copy = max(nz_copy, nzc(II,jj))
-    endif
-  enddo
-
-  do concurrent (jj=1:jje, II=1:iie, ks(II,jj) <= ke(II,jj)) DO_LOCALITY(local(k, b1)) ; if (dt(II,jj) > 0.0) then
-    k = ks(II,jj)
-    a_b(II,jj) = dt(II,jj)*(kappa(II,jj,k+1)*I_dz_int(II,jj,k+1))
-    b1 = 1.0 / (dz(II,jj,k) + a_b(II,jj))
-    c1(II,jj,k+1) = a_b(II,jj) * b1 ; d1(II,jj) = dz(II,jj,k) * b1 ! = 1 - c1
-
-    u(II,jj,k) = (b1 * dz(II,jj,k))*u0(II,jj,k) ; v(II,jj,k) = (b1 * dz(II,jj,k))*v0(II,jj,k)
-    T(II,jj,k) = (b1 * dz(II,jj,k))*T0(II,jj,k) ; Sal(II,jj,k) = (b1 * dz(II,jj,k))*S0(II,jj,k)
-  endif ; enddo
-  ! Loops over levels are skipped when they have no levels, because nvhpc 26.9 maps a zero-length
-  ! section that starts beyond the end of an array as a negative size.
-  if (kt_min+1 <= kt_max-1) then
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
-      do K=kt_min+1,kt_max-1
-        do concurrent (II=1:iie, (K >= ks(II,jj)+1) .and. (K <= ke(II,jj)-1)) DO_LOCALITY(local(a_a, bd1, b1))
-          if (dt(II,jj) > 0.0) then
-            a_a = a_b(II,jj)
-            a_b(II,jj) = dt(II,jj)*(kappa(II,jj,K+1)*I_dz_int(II,jj,K+1))
-            bd1 = dz(II,jj,k) + d1(II,jj)*a_a
-            b1 = 1.0 / (bd1 + a_b(II,jj))
-            c1(II,jj,K+1) = a_b(II,jj) * b1 ; d1(II,jj) = bd1 * b1 ! d1 = 1 - c1
-
-            u(II,jj,k) = b1 * (dz(II,jj,k)*u0(II,jj,k) + a_a*u(II,jj,k-1))
-            v(II,jj,k) = b1 * (dz(II,jj,k)*v0(II,jj,k) + a_a*v(II,jj,k-1))
-            T(II,jj,k) = b1 * (dz(II,jj,k)*T0(II,jj,k) + a_a*T(II,jj,k-1))
-            Sal(II,jj,k) = b1 * (dz(II,jj,k)*S0(II,jj,k) + a_a*Sal(II,jj,k-1))
-          endif
-        enddo
-      enddo
-    enddo
-  endif
-  do concurrent (jj=1:jje, II=1:iie, ks(II,jj) <= ke(II,jj)) DO_LOCALITY(local(kb, nz, a_a, b1, b1nz_0))
-    if (dt(II,jj) > 0.0) then
-      kb = ke(II,jj) ; nz = nzc(II,jj)
-      !   T and S have insulating boundary conditions, u & v use no-slip
-      ! bottom boundary conditions at the solid bottom.
-
-      ! For insulating boundary conditions or mixing simply stopping, use...
-      a_a = a_b(II,jj)
-      b1 = 1.0 / (dz(II,jj,kb) + d1(II,jj)*a_a)
-      T(II,jj,kb) = b1 * (dz(II,jj,kb)*T0(II,jj,kb) + a_a*T(II,jj,kb-1))
-      Sal(II,jj,kb) = b1 * (dz(II,jj,kb)*S0(II,jj,kb) + a_a*Sal(II,jj,kb-1))
-
-      !   There is no distinction between the effective boundary conditions for
-      ! tracers and velocities if the mixing is separated from the bottom, but if
-      ! the mixing goes all the way to the bottom, use no-slip BCs for velocities.
-      if (kb == nz) then
-        a_b(II,jj) = dt(II,jj)*(kappa(II,jj,nz+1)*I_dz_int(II,jj,nz+1))
-        b1nz_0 = 1.0 / ((dz(II,jj,nz) + d1(II,jj)*a_a) + a_b(II,jj))
-      else
-        b1nz_0 = b1
+  do concurrent (jj=1:jje) DO_LOCALITY(local(k, k_min, k_max, kt_min, kt_max, nz_copy))
+    ! Find the range of layers worked on in each column.  A column that is not worked on gets ks > ke.
+    do concurrent (II=1:iie)
+      ks(II,jj) = 1 ; ke(II,jj) = 0
+      if (use_col(II,jj)) then
+        ke(II,jj) = nzc(II,jj)
+        if (use_int) ks(II,jj) = max(ks_int(II,jj)-1,1)
+        if (use_int) ke(II,jj) = min(ke_int(II,jj),nzc(II,jj))
       endif
-      u(II,jj,kb) = b1nz_0 * (dz(II,jj,kb)*u0(II,jj,kb) + a_a*u(II,jj,kb-1))
-      v(II,jj,kb) = b1nz_0 * (dz(II,jj,kb)*v0(II,jj,kb) + a_a*v(II,jj,kb-1))
-      if (abs(u(II,jj,kb)) < vel_under) u(II,jj,kb) = 0.0
-      if (abs(v(II,jj,kb)) < vel_under) v(II,jj,kb) = 0.0
-    endif
-  enddo
-  if (kt_max-1 >= kt_min) then
-    do concurrent (jj=1:jje) DO_LOCALITY(local(k))
-      do k=kt_max-1,kt_min,-1
-        do concurrent (II=1:iie, (k >= ks(II,jj)) .and. (k <= ke(II,jj)-1)) ; if (dt(II,jj) > 0.0) then
-          u(II,jj,k) = u(II,jj,k) + c1(II,jj,k+1)*u(II,jj,k+1)
-          v(II,jj,k) = v(II,jj,k) + c1(II,jj,k+1)*v(II,jj,k+1)
-          if (abs(u(II,jj,k)) < vel_under) u(II,jj,k) = 0.0
-          if (abs(v(II,jj,k)) < vel_under) v(II,jj,k) = 0.0
-          T(II,jj,k) = T(II,jj,k) + c1(II,jj,k+1)*T(II,jj,k+1)
-          Sal(II,jj,k) = Sal(II,jj,k) + c1(II,jj,k+1)*Sal(II,jj,k+1)
-        endif ; enddo
+    enddo
+    k_min = nk+1 ; k_max = 0 ; kt_min = nk+1 ; kt_max = 0 ; nz_copy = 0
+    do concurrent (II=1:iie, ks(II,jj) <= ke(II,jj)) &
+        DO_LOCALITY(reduce(min: k_min, kt_min) reduce(max: k_max, kt_max, nz_copy))
+      k_min = min(k_min, ks(II,jj)) ; k_max = max(k_max, ke(II,jj))
+      if (dt(II,jj) > 0.0) then
+        kt_min = min(kt_min, ks(II,jj)) ; kt_max = max(kt_max, ke(II,jj))
+      else
+        nz_copy = max(nz_copy, nzc(II,jj))
+      endif
+    enddo
+
+    do concurrent (II=1:iie, ks(II,jj) <= ke(II,jj)) DO_LOCALITY(local(ktop, b1)) ; if (dt(II,jj) > 0.0) then
+      ktop = ks(II,jj)
+      a_b(II,jj) = dt(II,jj)*(kappa(II,jj,ktop+1)*I_dz_int(II,jj,ktop+1))
+      b1 = 1.0 / (dz(II,jj,ktop) + a_b(II,jj))
+      c1(II,jj,ktop+1) = a_b(II,jj) * b1 ; d1(II,jj) = dz(II,jj,ktop) * b1 ! = 1 - c1
+
+      u(II,jj,ktop) = (b1 * dz(II,jj,ktop))*u0(II,jj,ktop) ; v(II,jj,ktop) = (b1 * dz(II,jj,ktop))*v0(II,jj,ktop)
+      T(II,jj,ktop) = (b1 * dz(II,jj,ktop))*T0(II,jj,ktop) ; Sal(II,jj,ktop) = (b1 * dz(II,jj,ktop))*S0(II,jj,ktop)
+    endif ; enddo
+    do K=kt_min+1,kt_max-1
+      do concurrent (II=1:iie, (K >= ks(II,jj)+1) .and. (K <= ke(II,jj)-1)) DO_LOCALITY(local(a_a, bd1, b1))
+        if (dt(II,jj) > 0.0) then
+          a_a = a_b(II,jj)
+          a_b(II,jj) = dt(II,jj)*(kappa(II,jj,K+1)*I_dz_int(II,jj,K+1))
+          bd1 = dz(II,jj,k) + d1(II,jj)*a_a
+          b1 = 1.0 / (bd1 + a_b(II,jj))
+          c1(II,jj,K+1) = a_b(II,jj) * b1 ; d1(II,jj) = bd1 * b1 ! d1 = 1 - c1
+
+          u(II,jj,k) = b1 * (dz(II,jj,k)*u0(II,jj,k) + a_a*u(II,jj,k-1))
+          v(II,jj,k) = b1 * (dz(II,jj,k)*v0(II,jj,k) + a_a*v(II,jj,k-1))
+          T(II,jj,k) = b1 * (dz(II,jj,k)*T0(II,jj,k) + a_a*T(II,jj,k-1))
+          Sal(II,jj,k) = b1 * (dz(II,jj,k)*S0(II,jj,k) + a_a*Sal(II,jj,k-1))
+        endif
       enddo
     enddo
-  endif
+    do concurrent (II=1:iie, ks(II,jj) <= ke(II,jj)) DO_LOCALITY(local(kb, nz, a_a, b1, b1nz_0))
+      if (dt(II,jj) > 0.0) then
+        kb = ke(II,jj) ; nz = nzc(II,jj)
+        !   T and S have insulating boundary conditions, u & v use no-slip
+        ! bottom boundary conditions at the solid bottom.
 
-  ! Columns with dt <= 0.0 are copied without mixing.
-  do concurrent (k=1:nz_copy, jj=1:jje, II=1:iie, ks(II,jj) <= ke(II,jj))
-    if (k <= nzc(II,jj)) then ; if (.not.(dt(II,jj) > 0.0)) then
-      u(II,jj,k) = u0(II,jj,k) ; v(II,jj,k) = v0(II,jj,k)
-      T(II,jj,k) = T0(II,jj,k) ; Sal(II,jj,k) = S0(II,jj,k)
-      if (abs(u(II,jj,k)) < vel_under) u(II,jj,k) = 0.0
-      if (abs(v(II,jj,k)) < vel_under) v(II,jj,k) = 0.0
-    endif ; endif
-  enddo
+        ! For insulating boundary conditions or mixing simply stopping, use...
+        a_a = a_b(II,jj)
+        b1 = 1.0 / (dz(II,jj,kb) + d1(II,jj)*a_a)
+        T(II,jj,kb) = b1 * (dz(II,jj,kb)*T0(II,jj,kb) + a_a*T(II,jj,kb-1))
+        Sal(II,jj,kb) = b1 * (dz(II,jj,kb)*S0(II,jj,kb) + a_a*Sal(II,jj,kb-1))
 
-  ! Store the squared shear and the buoyancy frequency at interfaces
-  do concurrent (jj=1:jje, II=1:iie, ks(II,jj) <= ke(II,jj)) DO_LOCALITY(local(k, kb, nz))
-    k = ks(II,jj) ; kb = ke(II,jj) ; nz = nzc(II,jj)
-    S2(II,jj,1) = 0.0 ; S2(II,jj,nz+1) = 0.0
-    if (k > 1) &
-      S2(II,jj,k) = (((u(II,jj,k)-u0(II,jj,k-1))**2) + ((v(II,jj,k)-v0(II,jj,k-1))**2)) * &
-                    (L_to_Z*I_dz_int(II,jj,k))**2
-    if (kb<nz) &
-      S2(II,jj,kb+1) = (((u0(II,jj,kb+1)-u(II,jj,kb))**2) + ((v0(II,jj,kb+1)-v(II,jj,kb))**2)) * &
-                       (L_to_Z*I_dz_int(II,jj,kb+1))**2
+        !   There is no distinction between the effective boundary conditions for
+        ! tracers and velocities if the mixing is separated from the bottom, but if
+        ! the mixing goes all the way to the bottom, use no-slip BCs for velocities.
+        if (kb == nz) then
+          a_b(II,jj) = dt(II,jj)*(kappa(II,jj,nz+1)*I_dz_int(II,jj,nz+1))
+          b1nz_0 = 1.0 / ((dz(II,jj,nz) + d1(II,jj)*a_a) + a_b(II,jj))
+        else
+          b1nz_0 = b1
+        endif
+        u(II,jj,kb) = b1nz_0 * (dz(II,jj,kb)*u0(II,jj,kb) + a_a*u(II,jj,kb-1))
+        v(II,jj,kb) = b1nz_0 * (dz(II,jj,kb)*v0(II,jj,kb) + a_a*v(II,jj,kb-1))
+        if (abs(u(II,jj,kb)) < vel_under) u(II,jj,kb) = 0.0
+        if (abs(v(II,jj,kb)) < vel_under) v(II,jj,kb) = 0.0
+      endif
+    enddo
+    do k=kt_max-1,kt_min,-1
+      do concurrent (II=1:iie, (k >= ks(II,jj)) .and. (k <= ke(II,jj)-1)) ; if (dt(II,jj) > 0.0) then
+        u(II,jj,k) = u(II,jj,k) + c1(II,jj,k+1)*u(II,jj,k+1)
+        v(II,jj,k) = v(II,jj,k) + c1(II,jj,k+1)*v(II,jj,k+1)
+        if (abs(u(II,jj,k)) < vel_under) u(II,jj,k) = 0.0
+        if (abs(v(II,jj,k)) < vel_under) v(II,jj,k) = 0.0
+        T(II,jj,k) = T(II,jj,k) + c1(II,jj,k+1)*T(II,jj,k+1)
+        Sal(II,jj,k) = Sal(II,jj,k) + c1(II,jj,k+1)*Sal(II,jj,k+1)
+      endif ; enddo
+    enddo
 
-    N2(II,jj,1) = 0.0 ; N2(II,jj,nz+1) = 0.0
-    if (k > 1) &
-      N2(II,jj,k) = max(0.0, I_dz_int(II,jj,k) * &
-        (dbuoy_dT(II,jj,k) * (T0(II,jj,k-1)-T(II,jj,k)) + dbuoy_dS(II,jj,k) * (S0(II,jj,k-1)-Sal(II,jj,k))))
-    if (kb<nz) &
-      N2(II,jj,kb+1) = max(0.0, I_dz_int(II,jj,kb+1) * &
-        (dbuoy_dT(II,jj,kb+1) * (T(II,jj,kb)-T0(II,jj,kb+1)) + &
-         dbuoy_dS(II,jj,kb+1) * (Sal(II,jj,kb)-S0(II,jj,kb+1))))
-  enddo
-  if (k_min+1 <= k_max) then
-    do concurrent (K=k_min+1:k_max, jj=1:jje, II=1:iie, (K >= ks(II,jj)+1) .and. (K <= ke(II,jj)))
+    ! Columns with dt <= 0.0 are copied without mixing.
+    do concurrent (k=1:nz_copy, II=1:iie, ks(II,jj) <= ke(II,jj))
+      if (k <= nzc(II,jj)) then ; if (.not.(dt(II,jj) > 0.0)) then
+        u(II,jj,k) = u0(II,jj,k) ; v(II,jj,k) = v0(II,jj,k)
+        T(II,jj,k) = T0(II,jj,k) ; Sal(II,jj,k) = S0(II,jj,k)
+        if (abs(u(II,jj,k)) < vel_under) u(II,jj,k) = 0.0
+        if (abs(v(II,jj,k)) < vel_under) v(II,jj,k) = 0.0
+      endif ; endif
+    enddo
+
+    ! Store the squared shear and the buoyancy frequency at interfaces
+    do concurrent (II=1:iie, ks(II,jj) <= ke(II,jj)) DO_LOCALITY(local(ktop, kb, nz))
+      ktop = ks(II,jj) ; kb = ke(II,jj) ; nz = nzc(II,jj)
+      S2(II,jj,1) = 0.0 ; S2(II,jj,nz+1) = 0.0
+      if (ktop > 1) &
+        S2(II,jj,ktop) = (((u(II,jj,ktop)-u0(II,jj,ktop-1))**2) + ((v(II,jj,ktop)-v0(II,jj,ktop-1))**2)) * &
+                         (L_to_Z*I_dz_int(II,jj,ktop))**2
+      if (kb<nz) &
+        S2(II,jj,kb+1) = (((u0(II,jj,kb+1)-u(II,jj,kb))**2) + ((v0(II,jj,kb+1)-v(II,jj,kb))**2)) * &
+                         (L_to_Z*I_dz_int(II,jj,kb+1))**2
+
+      N2(II,jj,1) = 0.0 ; N2(II,jj,nz+1) = 0.0
+      if (ktop > 1) &
+        N2(II,jj,ktop) = max(0.0, I_dz_int(II,jj,ktop) * &
+          (dbuoy_dT(II,jj,ktop) * (T0(II,jj,ktop-1)-T(II,jj,ktop)) + &
+           dbuoy_dS(II,jj,ktop) * (S0(II,jj,ktop-1)-Sal(II,jj,ktop))))
+      if (kb<nz) &
+        N2(II,jj,kb+1) = max(0.0, I_dz_int(II,jj,kb+1) * &
+          (dbuoy_dT(II,jj,kb+1) * (T(II,jj,kb)-T0(II,jj,kb+1)) + &
+           dbuoy_dS(II,jj,kb+1) * (Sal(II,jj,kb)-S0(II,jj,kb+1))))
+    enddo
+    do concurrent (K=k_min+1:k_max, II=1:iie, (K >= ks(II,jj)+1) .and. (K <= ke(II,jj)))
       S2(II,jj,K) = (((u(II,jj,k)-u(II,jj,k-1))**2) + ((v(II,jj,k)-v(II,jj,k-1))**2)) * &
                     (L_to_Z*I_dz_int(II,jj,K))**2
       N2(II,jj,K) = max(0.0, I_dz_int(II,jj,K) * &
         (dbuoy_dT(II,jj,K) * (T(II,jj,k-1)-T(II,jj,k)) + dbuoy_dS(II,jj,K) * (Sal(II,jj,k-1)-Sal(II,jj,k))))
     enddo
-  endif
+  enddo
 
 end subroutine calculate_projected_state_block
 
