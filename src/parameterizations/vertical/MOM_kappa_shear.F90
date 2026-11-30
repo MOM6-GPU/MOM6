@@ -1688,7 +1688,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
                 K_Q, tke, kappa_out, active, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, dKdQ, e1, &
                 Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, ks_kap_prev, &
                 ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, check_Newton, iterating, &
-                going, nib, njb, iie, jje, kappa_src=kappa_src, local_src=local_src)
+                going, nib, njb, iie, jje, kappa_src, local_src, .true.)
 
     ! Determine the range of non-zero values of kappa_out.
     do concurrent (jj=1:jje, II=1:iie)
@@ -1931,7 +1931,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
                 K_Q_tmp, tke_pred, kappa_pred, mixing, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, &
                 dKdQ, e1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, &
                 ks_kap_prev, ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, &
-                check_Newton, iterating, going, nib, njb, iie, jje)
+                check_Newton, iterating, going, nib, njb, iie, jje, kappa_src, local_src, .false.)
 
     do concurrent (jj=1:jje, II=1:iie, mixing(II,jj))
       ks_kappa(II,jj) = GV%ke+1 ; ke_kappa(II,jj) = 0
@@ -1952,7 +1952,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
                 K_Q, tke_pred, kappa_pred, mixing, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, &
                 dKdQ, e1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, &
                 ks_kap_prev, ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, &
-                check_Newton, iterating, going, nib, njb, iie, jje)
+                check_Newton, iterating, going, nib, njb, iie, jje, kappa_src, local_src, .false.)
 
     do concurrent (jj=1:jje, II=1:iie, mixing(II,jj))
       dt_wt(II,jj) = dt_now(II,jj) / dt ; dt_rem(II,jj) = dt_rem(II,jj) - dt_now(II,jj)
@@ -2214,7 +2214,7 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
                       k_src, dQmdK, dKdQ, e1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
                       ks_src, ke_src, ks_kappa, ke_kappa, ks_kappa_prev, ke_kappa_prev, ke_tke, k_exit, &
                       do_Newton, abort_Newton, within_tolerance, check_Newton, iterating, going, &
-                      nib, njb, iie, jje, kappa_src, local_src)
+                      nib, njb, iie, jje, kappa_src, local_src, set_src)
   type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
   type(unit_scale_type),   intent(in) :: US  !< A dimensional unit scaling type
   type(Kappa_shear_CS),    intent(in) :: CS  !< This module's control structure.
@@ -2332,10 +2332,12 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
   logical, dimension(nib,njb), &
                 intent(inout) :: going    !< Work space for whether a column is still in a loop that it
                                           !! may leave early
-  real, dimension(nib,njb,SZK_(GV)+1), optional, &
-                intent(inout) :: kappa_src !< The source term for kappa [T-1 ~> s-1]
-  real, dimension(nib,njb,SZK_(GV)+1), optional, &
-                intent(inout) :: local_src !< The sum of all local sources for kappa [T-1 ~> s-1]
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: kappa_src !< The source term for kappa, set if set_src is true [T-1 ~> s-1]
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: local_src !< The sum of all local sources for kappa, set if set_src is
+                                          !! true [T-1 ~> s-1]
+  logical,      intent(in)    :: set_src  !< If true, set kappa_src and local_src
 
   ! Local variables
   real :: tke_src       ! The net source of TKE due to mixing against the shear and stratification
@@ -2383,9 +2385,9 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
   logical :: dKdQ_iteration_bug ! A copy of CS%dKdQ_iteration_bug
   logical :: any_iterating ! True if any column of the block is still iterating
   logical :: any_going  ! True if any column of a row is still in a loop that it may leave early
-  integer :: k_lo, k_hi ! The range of interfaces worked on by any column of the block in a loop
-  integer :: nz_max     ! The largest number of layers of the columns worked on
-  integer :: ke_tke_max ! The largest value of ke_tke of the columns using separate steps
+  integer :: k_lo, k_hi ! The range of interfaces worked on by any column of a row in a loop
+  integer :: nz_max     ! The largest number of layers of the columns of a row that are worked on
+  integer :: ke_tke_max ! The largest value of ke_tke of the columns of a row using separate steps
   integer :: II, jj, itt, k, K2, kb, nz
 
   c_N2 = CS%C_N**2 ; c_S2 = CS%C_S**2
@@ -2399,20 +2401,21 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
   dKdQ_iteration_bug = CS%dKdQ_iteration_bug ; m_to_Z = US%m_to_Z
 
   ! Set the state of every column of the block, with no sources in the columns not worked on.
-  nz_max = 0
-  do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(local(nz) reduce(max: nz_max))
-    do_Newton(II,jj) = .false. ; abort_Newton(II,jj) = .false.
-    Newton_err(II,jj) = 0.2     ! This initial value may be automatically reduced later.
-    ks_kappa(II,jj) = 2 ; ke_kappa(II,jj) = 0 ; ks_kappa_prev(II,jj) = 2 ; ke_kappa_prev(II,jj) = 0
-    ke_src(II,jj) = 0 ; ks_src(II,jj) = 1 ; ke_tke(II,jj) = 0 ; k_exit(II,jj) = 0
-    if (use_col(II,jj)) then
-      nz = nzc(II,jj) ; nz_max = max(nz_max, nz)
-      ke_kappa(II,jj) = nz ; ke_kappa_prev(II,jj) = nz
-      ks_src(II,jj) = nz+1
-    endif
-  enddo
+  any_iterating = .false.
+  do concurrent (jj=1:jje) DO_LOCALITY(local(k, nz_max, k_hi, any_going) reduce(.or.: any_iterating))
+    nz_max = 0
+    do concurrent (II=1:iie) DO_LOCALITY(local(nz) reduce(max: nz_max))
+      do_Newton(II,jj) = .false. ; abort_Newton(II,jj) = .false.
+      Newton_err(II,jj) = 0.2     ! This initial value may be automatically reduced later.
+      ks_kappa(II,jj) = 2 ; ke_kappa(II,jj) = 0 ; ks_kappa_prev(II,jj) = 2 ; ke_kappa_prev(II,jj) = 0
+      ke_src(II,jj) = 0 ; ks_src(II,jj) = 1 ; ke_tke(II,jj) = 0 ; k_exit(II,jj) = 0
+      if (use_col(II,jj)) then
+        nz = nzc(II,jj) ; nz_max = max(nz_max, nz)
+        ke_kappa(II,jj) = nz ; ke_kappa_prev(II,jj) = nz
+        ks_src(II,jj) = nz+1
+      endif
+    enddo
 
-  do concurrent (jj=1:jje) DO_LOCALITY(local(K))
     do K=2,nz_max ; do concurrent (II=1:iie, use_col(II,jj)) ; if (K <= nzc(II,jj)) then
       if (N2(II,jj,K) < Ri_crit * S2(II,jj,K)) then ! Equivalent to Ri < Ri_crit.
         K_src(II,jj,K) = (2.0 * Shearmix_rate * sqrt(S2(II,jj,K))) * &
@@ -2423,57 +2426,47 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
         k_src(II,jj,K) = 0.0
       endif
     endif ; enddo ; enddo
-  enddo
 
-  ! If there is no source anywhere in a column, return kappa(K) = 0 there.
-  k_hi = 0
-  do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(reduce(max: k_hi))
-    iterating(II,jj) = (ks_src(II,jj) <= ke_src(II,jj))
-    if (use_col(II,jj) .and. .not.iterating(II,jj)) k_hi = max(k_hi, nzc(II,jj)+1)
-  enddo
-  do concurrent (K=1:k_hi, jj=1:jje, II=1:iie, use_col(II,jj) .and. .not.iterating(II,jj))
-    if (K <= nzc(II,jj)+1) then
-      kappa(II,jj,K) = 0.0 ; K_Q(II,jj,K) = 0.0 ; tke(II,jj,K) = TKE_min
-    endif
-  enddo
-  if (present(kappa_src)) then
-    do concurrent (K=1:k_hi, jj=1:jje, II=1:iie, use_col(II,jj) .and. .not.iterating(II,jj))
-      if (K <= nzc(II,jj)+1) kappa_src(II,jj,K) = 0.0
+    ! If there is no source anywhere in a column, return kappa(K) = 0 there.
+    k_hi = 0
+    do concurrent (II=1:iie) DO_LOCALITY(reduce(max: k_hi))
+      iterating(II,jj) = (ks_src(II,jj) <= ke_src(II,jj))
+      if (use_col(II,jj) .and. .not.iterating(II,jj)) k_hi = max(k_hi, nzc(II,jj)+1)
     enddo
-  endif
-  if (present(local_src)) then
-    do concurrent (K=1:k_hi, jj=1:jje, II=1:iie, use_col(II,jj) .and. .not.iterating(II,jj))
-      if (K <= nzc(II,jj)+1) local_src(II,jj,K) = 0.0
+    do concurrent (K=1:k_hi, II=1:iie, use_col(II,jj) .and. .not.iterating(II,jj))
+      if (K <= nzc(II,jj)+1) then
+        kappa(II,jj,K) = 0.0 ; K_Q(II,jj,K) = 0.0 ; tke(II,jj,K) = TKE_min
+        if (set_src) kappa_src(II,jj,K) = 0.0
+        if (set_src) local_src(II,jj,K) = 0.0
+      endif
     enddo
-  endif
 
-  do concurrent (K=1:nz_max+1, jj=1:jje, II=1:iie, iterating(II,jj)) ; if (K <= nzc(II,jj)+1) then
-    kappa(II,jj,K) = kappa_in(II,jj,K)
+    do concurrent (K=1:nz_max+1, II=1:iie, iterating(II,jj)) ; if (K <= nzc(II,jj)+1) then
+      kappa(II,jj,K) = kappa_in(II,jj,K)
 !     TKE_decay(K) = c_n*sqrt(N2(K)) + c_s*sqrt(S2(K)) ! The expression in JHL.
-    TKE_decay(II,jj,K) = sqrt(c_n2*N2(II,jj,K) + c_s2*S2(II,jj,K))
-    if ((kappa(II,jj,K) > 0.0) .and. (K_Q(II,jj,K) > 0.0)) then
-      TKE(II,jj,K) = kappa(II,jj,K) / K_Q(II,jj,K) ! Perhaps take the max with TKE_min
-    else
-      TKE(II,jj,K) = TKE_min
-    endif
-  endif ; enddo
+      TKE_decay(II,jj,K) = sqrt(c_n2*N2(II,jj,K) + c_s2*S2(II,jj,K))
+      if ((kappa(II,jj,K) > 0.0) .and. (K_Q(II,jj,K) > 0.0)) then
+        TKE(II,jj,K) = kappa(II,jj,K) / K_Q(II,jj,K) ! Perhaps take the max with TKE_min
+      else
+        TKE(II,jj,K) = TKE_min
+      endif
+    endif ; enddo
 
-  ! Apply boundary conditions to kappa, then calculate the term (e1) that allows changes in TKE to be
-  ! calculated quickly below the deepest nonzero value of kappa.  If kappa = 0, below interface
-  ! k-1, the final changes in TKE are related by dQ(K+1) = e1(K+1)*dQ(K).
-  do concurrent (jj=1:jje, II=1:iie, iterating(II,jj)) DO_LOCALITY(local(nz, eden1, I_eden))
-    nz = nzc(II,jj)
-    kappa(II,jj,1) = 0.0 ; kappa(II,jj,nz+1) = 0.0
-    eden2(II,jj) = kappa0 * Idz(II,jj,nz)
-    if (tke_noflux_bottom_BC) then
-      eden1 = h_Int(II,jj,nz+1)*TKE_decay(II,jj,nz+1)
-      I_eden = 1.0 / (eden2(II,jj) + eden1)
-      e1(II,jj,nz+1) = eden2(II,jj) * I_eden ; ome(II,jj) = eden1 * I_eden
-    else
-      e1(II,jj,nz+1) = 0.0 ; ome(II,jj) = 1.0
-    endif
-  enddo
-  do concurrent (jj=1:jje) DO_LOCALITY(local(k))
+    ! Apply boundary conditions to kappa, then calculate the term (e1) that allows changes in TKE to be
+    ! calculated quickly below the deepest nonzero value of kappa.  If kappa = 0, below interface
+    ! k-1, the final changes in TKE are related by dQ(K+1) = e1(K+1)*dQ(K).
+    do concurrent (II=1:iie, iterating(II,jj)) DO_LOCALITY(local(nz, eden1, I_eden))
+      nz = nzc(II,jj)
+      kappa(II,jj,1) = 0.0 ; kappa(II,jj,nz+1) = 0.0
+      eden2(II,jj) = kappa0 * Idz(II,jj,nz)
+      if (tke_noflux_bottom_BC) then
+        eden1 = h_Int(II,jj,nz+1)*TKE_decay(II,jj,nz+1)
+        I_eden = 1.0 / (eden2(II,jj) + eden1)
+        e1(II,jj,nz+1) = eden2(II,jj) * I_eden ; ome(II,jj) = eden1 * I_eden
+      else
+        e1(II,jj,nz+1) = 0.0 ; ome(II,jj) = 1.0
+      endif
+    enddo
     do k=nz_max,2,-1
       do concurrent (II=1:iie, iterating(II,jj)) DO_LOCALITY(local(eden1, I_eden)) ; if (K <= nzc(II,jj)) then
         eden1 = h_Int(II,jj,K)*TKE_decay(II,jj,K) + ome(II,jj) * eden2(II,jj)
@@ -2482,54 +2475,62 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
         e1(II,jj,K) = eden2(II,jj) * I_eden ; ome(II,jj) = eden1 * I_eden ! = 1-e1
       endif ; enddo
     enddo
-  enddo
-  do concurrent (jj=1:jje, II=1:iie, iterating(II,jj))
-    e1(II,jj,1) = 0.0
+    do concurrent (II=1:iie, iterating(II,jj))
+      e1(II,jj,1) = 0.0
+    enddo
+
+    any_going = .false.
+    do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+      any_going = any_going .or. iterating(II,jj)
+    enddo
+    any_iterating = any_iterating .or. any_going
   enddo
 
   ! Iterate here to convergence to within some tolerance of order tol_err.
   do itt=1,CS%max_RiNo_it
-    any_iterating = .false.
-    do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(reduce(.or.: any_iterating))
-      any_iterating = any_iterating .or. iterating(II,jj)
-    enddo
     if (.not.any_iterating) exit
+    any_iterating = .false.
+    do concurrent (jj=1:jje) &
+        DO_LOCALITY(local(K, K2, k_lo, k_hi, nz_max, ke_tke_max, any_going) reduce(.or.: any_iterating))
+      nz_max = 0
+      do concurrent (II=1:iie, use_col(II,jj)) DO_LOCALITY(reduce(max: nz_max))
+        nz_max = max(nz_max, nzc(II,jj))
+      enddo
 
-  ! ----------------------------------------------------
-  ! Calculate TKE, in the columns that are not using Newton's method.
-  ! ----------------------------------------------------
+    ! ----------------------------------------------------
+    ! Calculate TKE, in the columns that are not using Newton's method.
+    ! ----------------------------------------------------
 
-    !   Use separate steps of the TKE and kappa equations, that are
-    ! explicit in the nonlinear source terms, implicit in a linearized
-    ! version of the nonlinear sink terms, and implicit in the linear
-    ! terms.
-    ke_tke_max = 0
-    do concurrent (jj=1:jje, II=1:iie, iterating(II,jj) .and. .not.do_Newton(II,jj)) &
-        DO_LOCALITY(reduce(max: ke_tke_max))
-      ke_tke(II,jj) = max(ke_kappa(II,jj),ke_kappa_prev(II,jj))+1
-      ke_tke_max = max(ke_tke_max, ke_tke(II,jj))
-    enddo
-    ! aQ is the coupling between adjacent interfaces [Z T-1 ~> m s-1].
-    do concurrent (k=1:min(ke_tke_max,nz_max), jj=1:jje, II=1:iie, &
-                   iterating(II,jj) .and. .not.do_Newton(II,jj) .and. (k <= ke_tke(II,jj)))
-      if (k <= nzc(II,jj)) then
-        aQ(II,jj,k) = (0.5*(kappa(II,jj,K)+kappa(II,jj,K+1)) + kappa0) * Idz(II,jj,k)
-      endif
-    enddo
-    do concurrent (jj=1:jje, II=1:iie, iterating(II,jj) .and. .not.do_Newton(II,jj)) &
-        DO_LOCALITY(local(tke_src, bQd1, bQ))
-      dQ(II,jj,1) = -TKE(II,jj,1)
-      if (tke_noflux_top_BC) then
-        tke_src = dz_h_Int(II,jj,1)*kappa0*S2(II,jj,1) + q0 * TKE_decay(II,jj,1) ! Uses that kappa(1) = 0
-        bQd1 = h_Int(II,jj,1) * TKE_decay(II,jj,1)
-        bQ = 1.0 / (bQd1 +  aQ(II,jj,1))
-        tke(II,jj,1) = bQ * (h_Int(II,jj,1)*tke_src)
-        cQ(II,jj,2) = aQ(II,jj,1) * bQ ; cQcomp(II,jj) = bQd1 * bQ ! = 1 - cQ
-      else
-        tke(II,jj,1) = q0 ; cQ(II,jj,2) = 0.0 ; cQcomp(II,jj) = 1.0
-      endif
-    enddo
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+      !   Use separate steps of the TKE and kappa equations, that are
+      ! explicit in the nonlinear source terms, implicit in a linearized
+      ! version of the nonlinear sink terms, and implicit in the linear
+      ! terms.
+      ke_tke_max = 0
+      do concurrent (II=1:iie, iterating(II,jj) .and. .not.do_Newton(II,jj)) &
+          DO_LOCALITY(reduce(max: ke_tke_max))
+        ke_tke(II,jj) = max(ke_kappa(II,jj),ke_kappa_prev(II,jj))+1
+        ke_tke_max = max(ke_tke_max, ke_tke(II,jj))
+      enddo
+      ! aQ is the coupling between adjacent interfaces [Z T-1 ~> m s-1].
+      do concurrent (k=1:min(ke_tke_max,nz_max), II=1:iie, &
+                     iterating(II,jj) .and. .not.do_Newton(II,jj) .and. (k <= ke_tke(II,jj)))
+        if (k <= nzc(II,jj)) then
+          aQ(II,jj,k) = (0.5*(kappa(II,jj,K)+kappa(II,jj,K+1)) + kappa0) * Idz(II,jj,k)
+        endif
+      enddo
+      do concurrent (II=1:iie, iterating(II,jj) .and. .not.do_Newton(II,jj)) &
+          DO_LOCALITY(local(tke_src, bQd1, bQ))
+        dQ(II,jj,1) = -TKE(II,jj,1)
+        if (tke_noflux_top_BC) then
+          tke_src = dz_h_Int(II,jj,1)*kappa0*S2(II,jj,1) + q0 * TKE_decay(II,jj,1) ! Uses that kappa(1) = 0
+          bQd1 = h_Int(II,jj,1) * TKE_decay(II,jj,1)
+          bQ = 1.0 / (bQd1 +  aQ(II,jj,1))
+          tke(II,jj,1) = bQ * (h_Int(II,jj,1)*tke_src)
+          cQ(II,jj,2) = aQ(II,jj,1) * bQ ; cQcomp(II,jj) = bQd1 * bQ ! = 1 - cQ
+        else
+          tke(II,jj,1) = q0 ; cQ(II,jj,2) = 0.0 ; cQcomp(II,jj) = 1.0
+        endif
+      enddo
       do K=2,ke_tke_max-1
         do concurrent (II=1:iie, iterating(II,jj) .and. .not.do_Newton(II,jj) .and. (K <= ke_tke(II,jj)-1)) &
             DO_LOCALITY(local(tke_src, bQd1, bQ))
@@ -2542,116 +2543,102 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
           cQ(II,jj,K+1) = aQ(II,jj,k) * bQ ; cQcomp(II,jj) = bQd1 * bQ ! = 1 - cQ
         enddo
       enddo
-    enddo
-    do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(local(nz, k, tke_src, bQ))
-      k_exit(II,jj) = 0
-      if (iterating(II,jj) .and. .not.do_Newton(II,jj)) then
-        nz = nzc(II,jj)
-        if ((ke_tke(II,jj) == nz+1) .and. .not.(tke_noflux_bottom_BC)) then
-          tke(II,jj,nz+1) = TKE_min
-          dQ(II,jj,nz+1) = 0.0
-        else
-          k = ke_tke(II,jj)
-          tke_src = dz_h_Int(II,jj,K)*kappa0*S2(II,jj,K) + q0*TKE_decay(II,jj,K) ! Uses that kappa(ke_tke) = 0
-          if (K == nz+1) then
-            dQ(II,jj,K) = -TKE(II,jj,K)
-            bQ = 1.0 / (h_Int(II,jj,K)*TKE_decay(II,jj,K) + cQcomp(II,jj)*aQ(II,jj,k-1))
-            tke(II,jj,K) = max(TKE_min, bQ * (h_Int(II,jj,K)*tke_src + aQ(II,jj,k-1)*tke(II,jj,K-1)))
-            dQ(II,jj,K) = tke(II,jj,K) + dQ(II,jj,K)
+      do concurrent (II=1:iie) DO_LOCALITY(local(nz, kb, tke_src, bQ))
+        k_exit(II,jj) = 0
+        if (iterating(II,jj) .and. .not.do_Newton(II,jj)) then
+          nz = nzc(II,jj)
+          if ((ke_tke(II,jj) == nz+1) .and. .not.(tke_noflux_bottom_BC)) then
+            tke(II,jj,nz+1) = TKE_min
+            dQ(II,jj,nz+1) = 0.0
           else
-            bQ = 1.0 / ((h_Int(II,jj,K)*TKE_decay(II,jj,K) + cQcomp(II,jj)*aQ(II,jj,k-1)) + aQ(II,jj,k))
-            cQ(II,jj,K+1) = aQ(II,jj,k) * bQ
-            ! Account for all changes deeper in the water column.
-            dQ(II,jj,K) = -TKE(II,jj,K)
-            tke(II,jj,K) = max((bQ * (h_Int(II,jj,K)*tke_src + aQ(II,jj,k-1)*tke(II,jj,K-1)) + &
-                                cQ(II,jj,K+1)*(tke(II,jj,K+1) - e1(II,jj,K+1)*tke(II,jj,K))) / &
-                               (1.0 - cQ(II,jj,K+1)*e1(II,jj,K+1)), TKE_min)
-            dQ(II,jj,K) = tke(II,jj,K) + dQ(II,jj,K)
-            ! The adjustment of TKE deeper in the water column below ends at k_exit, which is nz+2
-            ! if the adjustment goes all the way to the bottom.
-            k_exit(II,jj) = nz+2
+            kb = ke_tke(II,jj)
+            tke_src = dz_h_Int(II,jj,kb)*kappa0*S2(II,jj,kb) + q0*TKE_decay(II,jj,kb) ! Uses that kappa(ke_tke) = 0
+            if (kb == nz+1) then
+              dQ(II,jj,kb) = -TKE(II,jj,kb)
+              bQ = 1.0 / (h_Int(II,jj,kb)*TKE_decay(II,jj,kb) + cQcomp(II,jj)*aQ(II,jj,kb-1))
+              tke(II,jj,kb) = max(TKE_min, bQ * (h_Int(II,jj,kb)*tke_src + aQ(II,jj,kb-1)*tke(II,jj,kb-1)))
+              dQ(II,jj,kb) = tke(II,jj,kb) + dQ(II,jj,kb)
+            else
+              bQ = 1.0 / ((h_Int(II,jj,kb)*TKE_decay(II,jj,kb) + cQcomp(II,jj)*aQ(II,jj,kb-1)) + aQ(II,jj,kb))
+              cQ(II,jj,kb+1) = aQ(II,jj,kb) * bQ
+              ! Account for all changes deeper in the water column.
+              dQ(II,jj,kb) = -TKE(II,jj,kb)
+              tke(II,jj,kb) = max((bQ * (h_Int(II,jj,kb)*tke_src + aQ(II,jj,kb-1)*tke(II,jj,kb-1)) + &
+                                  cQ(II,jj,kb+1)*(tke(II,jj,kb+1) - e1(II,jj,kb+1)*tke(II,jj,kb))) / &
+                                 (1.0 - cQ(II,jj,kb+1)*e1(II,jj,kb+1)), TKE_min)
+              dQ(II,jj,kb) = tke(II,jj,kb) + dQ(II,jj,kb)
+              ! The adjustment of TKE deeper in the water column below ends at k_exit, which is nz+2
+              ! if the adjustment goes all the way to the bottom.
+              k_exit(II,jj) = nz+2
+            endif
           endif
         endif
-      endif
-      going(II,jj) = (k_exit(II,jj) > 0)
-    enddo
-    ! Adjust TKE deeper in the water column in case ke_tke increases.
-    ! This might not be strictly necessary?
-    k_lo = nz_max+2
-    do concurrent (jj=1:jje, II=1:iie, going(II,jj)) DO_LOCALITY(reduce(min: k_lo))
-      k_lo = min(k_lo, ke_tke(II,jj)+1)
-    enddo
-    ! Loops over levels are skipped when they have no levels, because nvhpc 26.9 maps a zero-length
-    ! section that starts beyond the end of an array as a negative size.
-    if (k_lo <= nz_max+1) then
-      do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_going))
-        do K=k_lo,nz_max+1
-          any_going = .false.
-          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
-            any_going = any_going .or. going(II,jj)
-          enddo
-          if (.not.any_going) cycle
-          do concurrent (II=1:iie, going(II,jj) .and. (K >= ke_tke(II,jj)+1)) ; if (K <= nzc(II,jj)+1) then
-            dQ(II,jj,K) = e1(II,jj,K)*dQ(II,jj,K-1)
-            tke(II,jj,K) = max(tke(II,jj,K) + dQ(II,jj,K), TKE_min)
-            if (abs(dQ(II,jj,K)) < roundoff*tke(II,jj,K)) then
-              k_exit(II,jj) = K ; going(II,jj) = .false.
-            endif
-          endif ; enddo
-        enddo
+        going(II,jj) = (k_exit(II,jj) > 0)
       enddo
-    endif
-    k_lo = nz_max+1
-    do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(reduce(min: k_lo))
-      going(II,jj) = (k_exit(II,jj) > 0)
-      if (going(II,jj)) k_lo = min(k_lo, k_exit(II,jj)+1)
-    enddo
-    if (k_lo <= nz_max) then
-      do concurrent (jj=1:jje) DO_LOCALITY(local(K2, any_going))
-        do K2=k_lo,nz_max
-          any_going = .false.
-          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
-            any_going = any_going .or. going(II,jj)
-          enddo
-          if (.not.any_going) cycle
-          do concurrent (II=1:iie, going(II,jj) .and. (K2 >= k_exit(II,jj)+1)) ; if (K2 <= nzc(II,jj)) then
-            if (dQ(II,jj,K2) == 0.0) then
-              going(II,jj) = .false.
-            else
-              dQ(II,jj,K2) = 0.0
-            endif
-          endif ; enddo
-        enddo
+      ! Adjust TKE deeper in the water column in case ke_tke increases.
+      ! This might not be strictly necessary?
+      k_lo = nz_max+2
+      do concurrent (II=1:iie, going(II,jj)) DO_LOCALITY(reduce(min: k_lo))
+        k_lo = min(k_lo, ke_tke(II,jj)+1)
       enddo
-    endif
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+      do K=k_lo,nz_max+1
+        any_going = .false.
+        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+          any_going = any_going .or. going(II,jj)
+        enddo
+        if (.not.any_going) cycle
+        do concurrent (II=1:iie, going(II,jj) .and. (K >= ke_tke(II,jj)+1)) ; if (K <= nzc(II,jj)+1) then
+          dQ(II,jj,K) = e1(II,jj,K)*dQ(II,jj,K-1)
+          tke(II,jj,K) = max(tke(II,jj,K) + dQ(II,jj,K), TKE_min)
+          if (abs(dQ(II,jj,K)) < roundoff*tke(II,jj,K)) then
+            k_exit(II,jj) = K ; going(II,jj) = .false.
+          endif
+        endif ; enddo
+      enddo
+      k_lo = nz_max+1
+      do concurrent (II=1:iie) DO_LOCALITY(reduce(min: k_lo))
+        going(II,jj) = (k_exit(II,jj) > 0)
+        if (going(II,jj)) k_lo = min(k_lo, k_exit(II,jj)+1)
+      enddo
+      do K2=k_lo,nz_max
+        any_going = .false.
+        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+          any_going = any_going .or. going(II,jj)
+        enddo
+        if (.not.any_going) cycle
+        do concurrent (II=1:iie, going(II,jj) .and. (K2 >= k_exit(II,jj)+1)) ; if (K2 <= nzc(II,jj)) then
+          if (dQ(II,jj,K2) == 0.0) then
+            going(II,jj) = .false.
+          else
+            dQ(II,jj,K2) = 0.0
+          endif
+        endif ; enddo
+      enddo
       do K=ke_tke_max-1,1,-1
         do concurrent (II=1:iie, iterating(II,jj) .and. .not.do_Newton(II,jj) .and. (K <= ke_tke(II,jj)-1))
           tke(II,jj,K) = max(tke(II,jj,K) + cQ(II,jj,K+1)*tke(II,jj,K+1), TKE_min)
           dQ(II,jj,K) = tke(II,jj,K) + dQ(II,jj,K)
         enddo
       enddo
-    enddo
 
-  ! ----------------------------------------------------
-  ! Calculate kappa, here defined at interfaces.
-  ! ----------------------------------------------------
+    ! ----------------------------------------------------
+    ! Calculate kappa, here defined at interfaces.
+    ! ----------------------------------------------------
 
-    do concurrent (jj=1:jje, II=1:iie)
-      going(II,jj) = (iterating(II,jj) .and. .not.do_Newton(II,jj))
-      if (going(II,jj)) then
-        ke_kappa_prev(II,jj) = ke_kappa(II,jj) ; ks_kappa_prev(II,jj) = ks_kappa(II,jj)
+      do concurrent (II=1:iie)
+        going(II,jj) = (iterating(II,jj) .and. .not.do_Newton(II,jj))
+        if (going(II,jj)) then
+          ke_kappa_prev(II,jj) = ke_kappa(II,jj) ; ks_kappa_prev(II,jj) = ks_kappa(II,jj)
 
-        dK(II,jj,1) = 0.0 ! kappa takes boundary values of 0.
-        cK(II,jj,2) = 0.0 ; cKcomp(II,jj) = 1.0
+          dK(II,jj,1) = 0.0 ! kappa takes boundary values of 0.
+          cK(II,jj,2) = 0.0 ; cKcomp(II,jj) = 1.0
+        endif
+      enddo
+      if (itt == 1) then
+        do concurrent (K=2:nz_max, II=1:iie, going(II,jj)) ; if (K <= nzc(II,jj)) then
+          I_Ld2(II,jj,K) = dz_h_Int(II,jj,K)*(N2(II,jj,K)*Ilambda2 + f2(II,jj)) / tke(II,jj,K) + I_L2_bdry(II,jj,K)
+        endif ; enddo
       endif
-    enddo
-    if (itt == 1) then
-      do concurrent (K=2:nz_max, jj=1:jje, II=1:iie, going(II,jj)) ; if (K <= nzc(II,jj)) then
-        I_Ld2(II,jj,K) = dz_h_Int(II,jj,K)*(N2(II,jj,K)*Ilambda2 + f2(II,jj)) / tke(II,jj,K) + I_L2_bdry(II,jj,K)
-      endif ; enddo
-    endif
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_going))
       do K=2,nz_max
         any_going = .false.
         do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
@@ -2679,28 +2666,24 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
           endif
         endif ; enddo
       enddo
-    enddo
-    k_lo = nz_max+2 ; k_hi = 0
-    do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(local(kb) reduce(min: k_lo) reduce(max: k_hi))
-      going(II,jj) = (iterating(II,jj) .and. .not.do_Newton(II,jj))
-      if (going(II,jj)) then
-        kb = ke_kappa(II,jj)
-        K_Q(II,jj,kb) = kappa(II,jj,kb) / tke(II,jj,kb)
-        dK(II,jj,kb) = dK(II,jj,kb) + kappa(II,jj,kb)
-        k_lo = min(k_lo, ke_kappa(II,jj)+2) ; k_hi = max(k_hi, ke_kappa_prev(II,jj))
-      endif
-    enddo
-    if (k_lo <= k_hi) then
-      do concurrent (K=k_lo:k_hi, jj=1:jje, II=1:iie, &
+      k_lo = nz_max+2 ; k_hi = 0
+      do concurrent (II=1:iie) DO_LOCALITY(local(kb) reduce(min: k_lo) reduce(max: k_hi))
+        going(II,jj) = (iterating(II,jj) .and. .not.do_Newton(II,jj))
+        if (going(II,jj)) then
+          kb = ke_kappa(II,jj)
+          K_Q(II,jj,kb) = kappa(II,jj,kb) / tke(II,jj,kb)
+          dK(II,jj,kb) = dK(II,jj,kb) + kappa(II,jj,kb)
+          k_lo = min(k_lo, ke_kappa(II,jj)+2) ; k_hi = max(k_hi, ke_kappa_prev(II,jj))
+        endif
+      enddo
+      do concurrent (K=k_lo:k_hi, II=1:iie, &
                      going(II,jj) .and. (K >= ke_kappa(II,jj)+2) .and. (K <= ke_kappa_prev(II,jj)))
         dK(II,jj,K) = -kappa(II,jj,K) ; kappa(II,jj,K) = 0.0 ; K_Q(II,jj,K) = 0.0
       enddo
-    endif
-    k_hi = 0
-    do concurrent (jj=1:jje, II=1:iie, going(II,jj)) DO_LOCALITY(reduce(max: k_hi))
-      k_hi = max(k_hi, ke_kappa(II,jj)-1)
-    enddo
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_going))
+      k_hi = 0
+      do concurrent (II=1:iie, going(II,jj)) DO_LOCALITY(reduce(max: k_hi))
+        k_hi = max(k_hi, ke_kappa(II,jj)-1)
+      enddo
       do K=k_hi,2,-1
         any_going = .false.
         do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
@@ -2723,48 +2706,44 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
           K_Q(II,jj,K) = kappa(II,jj,K) / tke(II,jj,K)
         enddo
       enddo
-    enddo
-    k_lo = nz_max+1 ; k_hi = 0
-    do concurrent (jj=1:jje, II=1:iie, iterating(II,jj) .and. .not.do_Newton(II,jj)) &
-        DO_LOCALITY(reduce(min: k_lo) reduce(max: k_hi))
-      k_lo = min(k_lo, ks_kappa_prev(II,jj)) ; k_hi = max(k_hi, ks_kappa(II,jj)-2)
-    enddo
-    if (k_lo <= k_hi) then
-      do concurrent (K=k_lo:k_hi, jj=1:jje, II=1:iie, iterating(II,jj) .and. .not.do_Newton(II,jj) .and. &
+      k_lo = nz_max+1 ; k_hi = 0
+      do concurrent (II=1:iie, iterating(II,jj) .and. .not.do_Newton(II,jj)) &
+          DO_LOCALITY(reduce(min: k_lo) reduce(max: k_hi))
+        k_lo = min(k_lo, ks_kappa_prev(II,jj)) ; k_hi = max(k_hi, ks_kappa(II,jj)-2)
+      enddo
+      do concurrent (K=k_lo:k_hi, II=1:iie, iterating(II,jj) .and. .not.do_Newton(II,jj) .and. &
                      (K >= ks_kappa_prev(II,jj)) .and. (K <= ks_kappa(II,jj)-2))
         kappa(II,jj,K) = 0.0 ; K_Q(II,jj,K) = 0.0
       enddo
-    endif
 
-  ! ----------------------------------------------------
-  !   Once the solutions are close enough, use a Newton's method solver of the
-  ! whole system to accelerate convergence.
-  ! ----------------------------------------------------
-    do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(local(tke_src, bQ))
-      going(II,jj) = (iterating(II,jj) .and. do_Newton(II,jj))
-      if (going(II,jj)) then
-        ks_kappa_prev(II,jj) = ks_kappa(II,jj) ; ke_kappa_prev(II,jj) = ke_kappa(II,jj)
-        ke_kappa(II,jj) = nzc(II,jj)
-        ks_kappa(II,jj) = 2
-        dK(II,jj,1) = 0.0 ; cK(II,jj,2) = 0.0 ; cKcomp(II,jj) = 1.0 ; dKdQ(II,jj,1) = 0.0
-        aQ(II,jj,1) = (0.5*(kappa(II,jj,1)+kappa(II,jj,2))+kappa0) * Idz(II,jj,1)
-        dQdz(II,jj,1) = 0.5*(TKE(II,jj,1) - TKE(II,jj,2))*Idz(II,jj,1)
-        if (tke_noflux_top_BC) then
-          tke_src = h_Int(II,jj,1) * (kappa0*dz_h_Int(II,jj,1)*S2(II,jj,1) - &
-                                      (TKE(II,jj,1) - q0)*TKE_decay(II,jj,1)) - &
-                    aQ(II,jj,1) * (TKE(II,jj,1) - TKE(II,jj,2))
+    ! ----------------------------------------------------
+    !   Once the solutions are close enough, use a Newton's method solver of the
+    ! whole system to accelerate convergence.
+    ! ----------------------------------------------------
+      do concurrent (II=1:iie) DO_LOCALITY(local(tke_src, bQ))
+        going(II,jj) = (iterating(II,jj) .and. do_Newton(II,jj))
+        if (going(II,jj)) then
+          ks_kappa_prev(II,jj) = ks_kappa(II,jj) ; ke_kappa_prev(II,jj) = ke_kappa(II,jj)
+          ke_kappa(II,jj) = nzc(II,jj)
+          ks_kappa(II,jj) = 2
+          dK(II,jj,1) = 0.0 ; cK(II,jj,2) = 0.0 ; cKcomp(II,jj) = 1.0 ; dKdQ(II,jj,1) = 0.0
+          aQ(II,jj,1) = (0.5*(kappa(II,jj,1)+kappa(II,jj,2))+kappa0) * Idz(II,jj,1)
+          dQdz(II,jj,1) = 0.5*(TKE(II,jj,1) - TKE(II,jj,2))*Idz(II,jj,1)
+          if (tke_noflux_top_BC) then
+            tke_src = h_Int(II,jj,1) * (kappa0*dz_h_Int(II,jj,1)*S2(II,jj,1) - &
+                                        (TKE(II,jj,1) - q0)*TKE_decay(II,jj,1)) - &
+                      aQ(II,jj,1) * (TKE(II,jj,1) - TKE(II,jj,2))
 
-          bQ = 1.0 / (aQ(II,jj,1) + h_Int(II,jj,1)*TKE_decay(II,jj,1))
-          cQ(II,jj,2) = aQ(II,jj,1) * bQ
-          cQcomp(II,jj) = (h_Int(II,jj,1)*TKE_decay(II,jj,1)) * bQ ! = 1 - cQ(2)
-          dQmdK(II,jj,2) = -dQdz(II,jj,1) * bQ
-          dQ(II,jj,1) = bQ * tke_src
-        else
-          dQ(II,jj,1) = 0.0 ; cQ(II,jj,2) = 0.0 ; cQcomp(II,jj) = 1.0 ; dQmdK(II,jj,2) = 0.0
+            bQ = 1.0 / (aQ(II,jj,1) + h_Int(II,jj,1)*TKE_decay(II,jj,1))
+            cQ(II,jj,2) = aQ(II,jj,1) * bQ
+            cQcomp(II,jj) = (h_Int(II,jj,1)*TKE_decay(II,jj,1)) * bQ ! = 1 - cQ(2)
+            dQmdK(II,jj,2) = -dQdz(II,jj,1) * bQ
+            dQ(II,jj,1) = bQ * tke_src
+          else
+            dQ(II,jj,1) = 0.0 ; cQ(II,jj,2) = 0.0 ; cQcomp(II,jj) = 1.0 ; dQmdK(II,jj,2) = 0.0
+          endif
         endif
-      endif
-    enddo
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_going))
+      enddo
       do K=2,nz_max
         any_going = .false.
         do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
@@ -2845,71 +2824,65 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
           endif
         enddo
       enddo
-    enddo
-    do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(local(nz, K, tke_src, v1, decay_term_Q, bQ, kb))
-      going(II,jj) = .false.
-      if (iterating(II,jj) .and. do_Newton(II,jj)) then
-        nz = nzc(II,jj)
-        if ((ke_kappa(II,jj) == nz) .and. (.not. abort_Newton(II,jj))) then
-          dK(II,jj,nz+1) = 0.0 ; dKdQ(II,jj,nz+1) = 0.0
-          if (tke_noflux_bottom_BC) then
-            K = nz+1
-            tke_src = h_Int(II,jj,K) * (kappa0*dz_h_Int(II,jj,K)*S2(II,jj,K) - &
-                                        (TKE(II,jj,K) - q0)*TKE_decay(II,jj,K)) + &
-                      aQ(II,jj,k-1) * (TKE(II,jj,K-1) - TKE(II,jj,K))
+      do concurrent (II=1:iie) DO_LOCALITY(local(nz, tke_src, v1, decay_term_Q, bQ, kb))
+        going(II,jj) = .false.
+        if (iterating(II,jj) .and. do_Newton(II,jj)) then
+          nz = nzc(II,jj)
+          if ((ke_kappa(II,jj) == nz) .and. (.not. abort_Newton(II,jj))) then
+            dK(II,jj,nz+1) = 0.0 ; dKdQ(II,jj,nz+1) = 0.0
+            if (tke_noflux_bottom_BC) then
+              kb = nz+1
+              tke_src = h_Int(II,jj,kb) * (kappa0*dz_h_Int(II,jj,kb)*S2(II,jj,kb) - &
+                                          (TKE(II,jj,kb) - q0)*TKE_decay(II,jj,kb)) + &
+                        aQ(II,jj,kb-1) * (TKE(II,jj,kb-1) - TKE(II,jj,kb))
 
-            v1 = aQ(II,jj,k-1) + dQdz(II,jj,k-1)*dKdQ(II,jj,K-1)
-            decay_term_Q = max(0.0, h_Int(II,jj,K)*TKE_decay(II,jj,K) - &
-                                    dQdz(II,jj,k-1)*dKdQ(II,jj,K-1)*cQ(II,jj,K))
-            if (decay_term_Q < 0.0) then
-              abort_Newton(II,jj) = .true.
+              v1 = aQ(II,jj,kb-1) + dQdz(II,jj,kb-1)*dKdQ(II,jj,kb-1)
+              decay_term_Q = max(0.0, h_Int(II,jj,kb)*TKE_decay(II,jj,kb) - &
+                                      dQdz(II,jj,kb-1)*dKdQ(II,jj,kb-1)*cQ(II,jj,kb))
+              if (decay_term_Q < 0.0) then
+                abort_Newton(II,jj) = .true.
+              else
+                bQ = 1.0 / (aQ(II,jj,kb) + (cQcomp(II,jj)*aQ(II,jj,kb-1) + decay_term_Q))
+              ! Ensure that TKE+dQ will not drop below 0.5*TKE.
+                dQ(II,jj,kb) = max(bQ * ((v1 * dQ(II,jj,kb-1) + dQdz(II,jj,kb-1)*dK(II,jj,kb-1)) + tke_src), &
+                                  -0.5*TKE(II,jj,kb))
+                TKE(II,jj,kb) = max(TKE(II,jj,kb) + dQ(II,jj,kb), TKE_min)
+              endif
             else
-              bQ = 1.0 / (aQ(II,jj,k) + (cQcomp(II,jj)*aQ(II,jj,k-1) + decay_term_Q))
-            ! Ensure that TKE+dQ will not drop below 0.5*TKE.
-              dQ(II,jj,K) = max(bQ * ((v1 * dQ(II,jj,K-1) + dQdz(II,jj,k-1)*dK(II,jj,K-1)) + tke_src), &
-                                -0.5*TKE(II,jj,K))
-              TKE(II,jj,K) = max(TKE(II,jj,K) + dQ(II,jj,K), TKE_min)
+              dQ(II,jj,nz+1) = 0.0
             endif
-          else
-            dQ(II,jj,nz+1) = 0.0
+          elseif (.not. abort_Newton(II,jj)) then
+            ! Alter the first-guess determination of dQ(K).
+            kb = ke_kappa(II,jj)
+            dQ(II,jj,kb+1) = dQ(II,jj,kb+1) / (1.0 - cQ(II,jj,kb+2)*e1(II,jj,kb+2))
+            TKE(II,jj,kb+1) = max(TKE(II,jj,kb+1) + dQ(II,jj,kb+1), TKE_min)
+            going(II,jj) = .true.
           endif
-        elseif (.not. abort_Newton(II,jj)) then
-          ! Alter the first-guess determination of dQ(K).
-          kb = ke_kappa(II,jj)
-          dQ(II,jj,kb+1) = dQ(II,jj,kb+1) / (1.0 - cQ(II,jj,kb+2)*e1(II,jj,kb+2))
-          TKE(II,jj,kb+1) = max(TKE(II,jj,kb+1) + dQ(II,jj,kb+1), TKE_min)
-          going(II,jj) = .true.
         endif
-      endif
-    enddo
-    k_lo = nz_max+2
-    do concurrent (jj=1:jje, II=1:iie, going(II,jj)) DO_LOCALITY(reduce(min: k_lo))
-      k_lo = min(k_lo, ke_kappa(II,jj)+2)
-    enddo
-    if (k_lo <= nz_max+1) then
-      do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_going))
-        do K=k_lo,nz_max+1
-          any_going = .false.
-          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
-            any_going = any_going .or. going(II,jj)
-          enddo
-          if (.not.any_going) cycle
-          do concurrent (II=1:iie, going(II,jj) .and. (K >= ke_kappa(II,jj)+2)) ; if (K <= nzc(II,jj)+1) then
-            dK(II,jj,K) = 0.0
-          ! Ensure that TKE+dQ will not drop below 0.5*TKE.
-            dQ(II,jj,K) = max(e1(II,jj,K)*dQ(II,jj,K-1),-0.5*TKE(II,jj,K))
-            TKE(II,jj,K) = max(TKE(II,jj,K) + dQ(II,jj,K), TKE_min)
-            if (abs(dQ(II,jj,K)) < roundoff*TKE(II,jj,K)) going(II,jj) = .false.
-          endif ; enddo
-        enddo
       enddo
-    endif
-    k_hi = 0
-    do concurrent (jj=1:jje, II=1:iie) DO_LOCALITY(reduce(max: k_hi))
-      going(II,jj) = (iterating(II,jj) .and. do_Newton(II,jj) .and. .not.abort_Newton(II,jj))
-      if (going(II,jj)) k_hi = max(k_hi, ke_kappa(II,jj))
-    enddo
-    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+      k_lo = nz_max+2
+      do concurrent (II=1:iie, going(II,jj)) DO_LOCALITY(reduce(min: k_lo))
+        k_lo = min(k_lo, ke_kappa(II,jj)+2)
+      enddo
+      do K=k_lo,nz_max+1
+        any_going = .false.
+        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+          any_going = any_going .or. going(II,jj)
+        enddo
+        if (.not.any_going) cycle
+        do concurrent (II=1:iie, going(II,jj) .and. (K >= ke_kappa(II,jj)+2)) ; if (K <= nzc(II,jj)+1) then
+          dK(II,jj,K) = 0.0
+        ! Ensure that TKE+dQ will not drop below 0.5*TKE.
+          dQ(II,jj,K) = max(e1(II,jj,K)*dQ(II,jj,K-1),-0.5*TKE(II,jj,K))
+          TKE(II,jj,K) = max(TKE(II,jj,K) + dQ(II,jj,K), TKE_min)
+          if (abs(dQ(II,jj,K)) < roundoff*TKE(II,jj,K)) going(II,jj) = .false.
+        endif ; enddo
+      enddo
+      k_hi = 0
+      do concurrent (II=1:iie) DO_LOCALITY(reduce(max: k_hi))
+        going(II,jj) = (iterating(II,jj) .and. do_Newton(II,jj) .and. .not.abort_Newton(II,jj))
+        if (going(II,jj)) k_hi = max(k_hi, ke_kappa(II,jj))
+      enddo
       do K=k_hi,2,-1 ; do concurrent (II=1:iie, going(II,jj) .and. (K <= ke_kappa(II,jj)))
         ! Ensure that TKE+dQ will not drop below 0.5*TKE.
         dQ(II,jj,K) = max(dQ(II,jj,K) + (cQ(II,jj,K+1)*dQ(II,jj,K+1) + dQmdK(II,jj,K+1) * dK(II,jj,K+1)), &
@@ -2930,121 +2903,128 @@ subroutine find_kappa_tke_block(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, 
           if (K<=ks_kappa(II,jj)) ks_kappa(II,jj) = 2
         endif
       enddo ; enddo
-    enddo
-    do concurrent (jj=1:jje, II=1:iie, going(II,jj))
-      dQ(II,jj,1) = max(dQ(II,jj,1) + cQ(II,jj,2)*dQ(II,jj,2) + dQmdK(II,jj,2) * dK(II,jj,2), &
-                        TKE_min - TKE(II,jj,1))
-      TKE(II,jj,1) = max(TKE(II,jj,1) + dQ(II,jj,1), TKE_min)
-      dK(II,jj,1) = 0.0
-    enddo
+      do concurrent (II=1:iie, going(II,jj))
+        dQ(II,jj,1) = max(dQ(II,jj,1) + cQ(II,jj,2)*dQ(II,jj,2) + dQmdK(II,jj,2) * dK(II,jj,2), &
+                          TKE_min - TKE(II,jj,1))
+        TKE(II,jj,1) = max(TKE(II,jj,1) + dQ(II,jj,1), TKE_min)
+        dK(II,jj,1) = 0.0
+      enddo
 
-    ! Test kappa for convergence...
-    do concurrent (jj=1:jje, II=1:iie)
-      check_Newton(II,jj) = .false.
-      going(II,jj) = iterating(II,jj)
-      if (iterating(II,jj)) then
-        if ((tol_err < Newton_err(II,jj)) .and. (.not.abort_Newton(II,jj))) then
-          !  A lower tolerance is used to switch to Newton's method than to switch back.
-          check_Newton(II,jj) = .true.
-          Newton_test(II,jj) = Newton_err(II,jj) ; if (do_Newton(II,jj)) Newton_test(II,jj) = 2.0*Newton_err(II,jj)
-          within_tolerance(II,jj) = .true. ; do_Newton(II,jj) = .true.
-        else  ! Newton's method will not be used again, so no need to check.
-          within_tolerance(II,jj) = .true.
+      ! Test kappa for convergence...
+      do concurrent (II=1:iie)
+        check_Newton(II,jj) = .false.
+        going(II,jj) = iterating(II,jj)
+        if (iterating(II,jj)) then
+          if ((tol_err < Newton_err(II,jj)) .and. (.not.abort_Newton(II,jj))) then
+            !  A lower tolerance is used to switch to Newton's method than to switch back.
+            check_Newton(II,jj) = .true.
+            Newton_test(II,jj) = Newton_err(II,jj) ; if (do_Newton(II,jj)) Newton_test(II,jj) = 2.0*Newton_err(II,jj)
+            within_tolerance(II,jj) = .true. ; do_Newton(II,jj) = .true.
+          else  ! Newton's method will not be used again, so no need to check.
+            within_tolerance(II,jj) = .true.
+          endif
         endif
-      endif
-    enddo
-    k_lo = nz_max+1 ; k_hi = 0
-    do concurrent (jj=1:jje, II=1:iie, going(II,jj)) DO_LOCALITY(reduce(min: k_lo) reduce(max: k_hi))
-      k_lo = min(k_lo, min(ks_kappa(II,jj),ks_kappa_prev(II,jj)))
-      k_hi = max(k_hi, max(ke_kappa(II,jj),ke_kappa_prev(II,jj)))
-    enddo
-    if (k_lo <= k_hi) then
-      do concurrent (jj=1:jje) DO_LOCALITY(local(K, any_going))
-        do K=k_lo,k_hi
-          any_going = .false.
-          do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
-            any_going = any_going .or. going(II,jj)
-          enddo
-          if (.not.any_going) cycle
-          do concurrent (II=1:iie, going(II,jj) .and. (K >= min(ks_kappa(II,jj),ks_kappa_prev(II,jj))) .and. &
-                                   (K <= max(ke_kappa(II,jj),ke_kappa_prev(II,jj)))) DO_LOCALITY(local(kappa_mean))
-            if (check_Newton(II,jj)) then
-              kappa_mean = kappa0 + (kappa(II,jj,K) - 0.5*dK(II,jj,K))
-              if (abs(dK(II,jj,K)) > Newton_test(II,jj) * kappa_mean) then
-                if (do_Newton(II,jj)) abort_Newton(II,jj) = .true.
-                within_tolerance(II,jj) = .false. ; do_Newton(II,jj) = .false. ; going(II,jj) = .false. ; cycle
-              elseif (abs(dK(II,jj,K)) > tol_err * kappa_mean) then
-                within_tolerance(II,jj) = .false.
-                if (.not.do_Newton(II,jj)) then ; going(II,jj) = .false. ; cycle ; endif
-              endif
-              if (abs(dQ(II,jj,K)) > Newton_test(II,jj)*(tke(II,jj,K) - 0.5*dQ(II,jj,K))) then
-                if (do_Newton(II,jj)) abort_Newton(II,jj) = .true.
-                do_Newton(II,jj) = .false. ; if (.not.within_tolerance(II,jj)) going(II,jj) = .false.
-              endif
-            else
-              if (abs(dK(II,jj,K)) > tol_err * (kappa0 + (kappa(II,jj,K) - 0.5*dK(II,jj,K)))) then
-                within_tolerance(II,jj) = .false. ; going(II,jj) = .false.
-              endif
+      enddo
+      k_lo = nz_max+1 ; k_hi = 0
+      do concurrent (II=1:iie, going(II,jj)) DO_LOCALITY(reduce(min: k_lo) reduce(max: k_hi))
+        k_lo = min(k_lo, min(ks_kappa(II,jj),ks_kappa_prev(II,jj)))
+        k_hi = max(k_hi, max(ke_kappa(II,jj),ke_kappa_prev(II,jj)))
+      enddo
+      do K=k_lo,k_hi
+        any_going = .false.
+        do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+          any_going = any_going .or. going(II,jj)
+        enddo
+        if (.not.any_going) cycle
+        do concurrent (II=1:iie, going(II,jj) .and. (K >= min(ks_kappa(II,jj),ks_kappa_prev(II,jj))) .and. &
+                                 (K <= max(ke_kappa(II,jj),ke_kappa_prev(II,jj)))) DO_LOCALITY(local(kappa_mean))
+          if (check_Newton(II,jj)) then
+            kappa_mean = kappa0 + (kappa(II,jj,K) - 0.5*dK(II,jj,K))
+            if (abs(dK(II,jj,K)) > Newton_test(II,jj) * kappa_mean) then
+              if (do_Newton(II,jj)) abort_Newton(II,jj) = .true.
+              within_tolerance(II,jj) = .false. ; do_Newton(II,jj) = .false. ; going(II,jj) = .false. ; cycle
+            elseif (abs(dK(II,jj,K)) > tol_err * kappa_mean) then
+              within_tolerance(II,jj) = .false.
+              if (.not.do_Newton(II,jj)) then ; going(II,jj) = .false. ; cycle ; endif
             endif
-          enddo
+            if (abs(dQ(II,jj,K)) > Newton_test(II,jj)*(tke(II,jj,K) - 0.5*dQ(II,jj,K))) then
+              if (do_Newton(II,jj)) abort_Newton(II,jj) = .true.
+              do_Newton(II,jj) = .false. ; if (.not.within_tolerance(II,jj)) going(II,jj) = .false.
+            endif
+          else
+            if (abs(dK(II,jj,K)) > tol_err * (kappa0 + (kappa(II,jj,K) - 0.5*dK(II,jj,K)))) then
+              within_tolerance(II,jj) = .false. ; going(II,jj) = .false.
+            endif
+          endif
         enddo
       enddo
-    endif
 
-    do concurrent (jj=1:jje, II=1:iie)
-      going(II,jj) = (iterating(II,jj) .and. abort_Newton(II,jj))
-      if (going(II,jj)) then
-        do_Newton(II,jj) = .false. ; abort_Newton(II,jj) = .false.
-        ! We went to Newton too quickly last time, so restrict the tolerance.
-        Newton_err(II,jj) = 0.5*Newton_err(II,jj)
-        ke_kappa_prev(II,jj) = nzc(II,jj)
-      endif
-    enddo
-    do concurrent (K=2:nz_max, jj=1:jje, II=1:iie, going(II,jj)) ; if (K <= nzc(II,jj)) then
-      K_Q(II,jj,K) = kappa(II,jj,K) / max(TKE(II,jj,K), TKE_min)
-    endif ; enddo
+      do concurrent (II=1:iie)
+        going(II,jj) = (iterating(II,jj) .and. abort_Newton(II,jj))
+        if (going(II,jj)) then
+          do_Newton(II,jj) = .false. ; abort_Newton(II,jj) = .false.
+          ! We went to Newton too quickly last time, so restrict the tolerance.
+          Newton_err(II,jj) = 0.5*Newton_err(II,jj)
+          ke_kappa_prev(II,jj) = nzc(II,jj)
+        endif
+      enddo
+      do concurrent (K=2:nz_max, II=1:iie, going(II,jj)) ; if (K <= nzc(II,jj)) then
+        K_Q(II,jj,K) = kappa(II,jj,K) / max(TKE(II,jj,K), TKE_min)
+      endif ; enddo
 
-    do concurrent (jj=1:jje, II=1:iie, iterating(II,jj))
-      if (within_tolerance(II,jj)) iterating(II,jj) = .false.
+      do concurrent (II=1:iie, iterating(II,jj))
+        if (within_tolerance(II,jj)) iterating(II,jj) = .false.
+      enddo
+      any_going = .false.
+      do concurrent (II=1:iie) DO_LOCALITY(reduce(.or.: any_going))
+        any_going = any_going .or. iterating(II,jj)
+      enddo
+      any_iterating = any_iterating .or. any_going
     enddo
   enddo
 
-  ! The columns that are still using Newton's method need K_Q to be calculated.
-  do concurrent (K=1:nz_max+1, jj=1:jje, II=1:iie, do_Newton(II,jj)) ; if (K <= nzc(II,jj)+1) then
-    if (K <= ks_kappa(II,jj)-1) then
-      K_Q(II,jj,K) = 0.0
-    elseif (K <= ke_kappa(II,jj)) then
-      K_Q(II,jj,K) = kappa(II,jj,K) / TKE(II,jj,K)
-    else
-      K_Q(II,jj,K) = 0.0
-    endif
-  endif ; enddo
-
-  ! The columns with sources are those with ks_src <= ke_src.
-  if (present(local_src)) then
-    do concurrent (jj=1:jje, II=1:iie, ks_src(II,jj) <= ke_src(II,jj))
-      local_src(II,jj,1) = 0.0 ; local_src(II,jj,nzc(II,jj)+1) = 0.0
+  do concurrent (jj=1:jje) DO_LOCALITY(local(nz_max))
+    nz_max = 0
+    do concurrent (II=1:iie, use_col(II,jj)) DO_LOCALITY(reduce(max: nz_max))
+      nz_max = max(nz_max, nzc(II,jj))
     enddo
-    do concurrent (K=2:nz_max, jj=1:jje, II=1:iie, ks_src(II,jj) <= ke_src(II,jj)) &
-        DO_LOCALITY(local(diffusive_src, chg_by_k0)) ; if (K <= nzc(II,jj)) then
-      diffusive_src = Idz(II,jj,k-1)*(kappa(II,jj,K-1)-kappa(II,jj,K)) + Idz(II,jj,k)*(kappa(II,jj,K+1)-kappa(II,jj,K))
-      chg_by_k0 = kappa0 * ((Idz(II,jj,k-1)+Idz(II,jj,k)) / h_Int(II,jj,K) + I_Ld2(II,jj,K))
-      if (diffusive_src <= 0.0) then
-        local_src(II,jj,K) = K_src(II,jj,K) + chg_by_k0
+    ! The columns that are still using Newton's method need K_Q to be calculated.
+    do concurrent (K=1:nz_max+1, II=1:iie, do_Newton(II,jj)) ; if (K <= nzc(II,jj)+1) then
+      if (K <= ks_kappa(II,jj)-1) then
+        K_Q(II,jj,K) = 0.0
+      elseif (K <= ke_kappa(II,jj)) then
+        K_Q(II,jj,K) = kappa(II,jj,K) / TKE(II,jj,K)
       else
-        local_src(II,jj,K) = (K_src(II,jj,K) + chg_by_k0) + diffusive_src / h_Int(II,jj,K)
+        K_Q(II,jj,K) = 0.0
       endif
     endif ; enddo
-  endif
-  if (present(kappa_src)) then
-    do concurrent (jj=1:jje, II=1:iie, ks_src(II,jj) <= ke_src(II,jj))
-      kappa_src(II,jj,1) = 0.0 ; kappa_src(II,jj,nzc(II,jj)+1) = 0.0
-    enddo
-    do concurrent (K=2:nz_max, jj=1:jje, II=1:iie, ks_src(II,jj) <= ke_src(II,jj)) ; if (K <= nzc(II,jj)) then
-      kappa_src(II,jj,K) = K_src(II,jj,K)
-    endif ; enddo
-  endif
 
+    ! The columns with sources are those with ks_src <= ke_src.
+    if (set_src) then
+      do concurrent (II=1:iie, ks_src(II,jj) <= ke_src(II,jj))
+        local_src(II,jj,1) = 0.0 ; local_src(II,jj,nzc(II,jj)+1) = 0.0
+      enddo
+      do concurrent (K=2:nz_max, II=1:iie, ks_src(II,jj) <= ke_src(II,jj)) &
+          DO_LOCALITY(local(diffusive_src, chg_by_k0)) ; if (K <= nzc(II,jj)) then
+        diffusive_src = Idz(II,jj,k-1)*(kappa(II,jj,K-1)-kappa(II,jj,K)) + &
+                        Idz(II,jj,k)*(kappa(II,jj,K+1)-kappa(II,jj,K))
+        chg_by_k0 = kappa0 * ((Idz(II,jj,k-1)+Idz(II,jj,k)) / h_Int(II,jj,K) + I_Ld2(II,jj,K))
+        if (diffusive_src <= 0.0) then
+          local_src(II,jj,K) = K_src(II,jj,K) + chg_by_k0
+        else
+          local_src(II,jj,K) = (K_src(II,jj,K) + chg_by_k0) + diffusive_src / h_Int(II,jj,K)
+        endif
+      endif ; enddo
+    endif
+    if (set_src) then
+      do concurrent (II=1:iie, ks_src(II,jj) <= ke_src(II,jj))
+        kappa_src(II,jj,1) = 0.0 ; kappa_src(II,jj,nzc(II,jj)+1) = 0.0
+      enddo
+      do concurrent (K=2:nz_max, II=1:iie, ks_src(II,jj) <= ke_src(II,jj)) ; if (K <= nzc(II,jj)) then
+        kappa_src(II,jj,K) = K_src(II,jj,K)
+      endif ; enddo
+    endif
+  enddo
 end subroutine find_kappa_tke_block
 
 !> This subroutine initializes the parameters that regulate shear-driven mixing
