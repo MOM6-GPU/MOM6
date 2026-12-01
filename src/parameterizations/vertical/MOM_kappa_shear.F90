@@ -123,6 +123,11 @@ type, public :: Kappa_shear_CS ; private
   integer :: njblock         !< The j block size used in the kappa shear calculations [nondim].
   integer :: segment_width   !< The number of adjacent columns in a row of a block whose iterations
                              !! are worked through together, or 0 for the whole row [nondim].
+  integer :: column_order    !< The order in which the columns of a block are worked on: 0 for the order of the
+                             !! block, or 2 for a list of the columns that are not land, sorted by the
+                             !! number of layers of each column with the deepest first [nondim].
+  integer :: pack_chunk      !< The largest number of listed columns that are worked on in one call when
+                             !! column_order is 2, or 0 for all of the columns of a block [nondim].
   logical :: debug = .false. !< If true, write verbose debugging messages.
   type(diag_ctrl), pointer :: diag => NULL() !< A structure that is used to
                              !! regulate the timing of diagnostic output.
@@ -741,10 +746,13 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     tke_full, & ! tke mapped back to the original interfaces [Z2 T-2 ~> m2 s-2].
     kf          ! The fractional weight of interface kc+1 for
                 ! interpolating back to the original index space [nondim].
-  real, dimension(SZK_(GV)+1) :: &
-    a1_col, &   ! a1 is the coupling between adjacent interfaces in the TKE,
+  ! a1_blk and c1_blk are block arrays rather than private column arrays, because device compilers place private
+  ! arrays whose size is not a compile-time constant in device global memory.
+  real, dimension(merge(G%iecB-(G%isc-1)+2, CS%niblock, CS%niblock==0), &
+                  merge(G%jecB-(G%jsc-1)+2, CS%njblock, CS%njblock==0), SZK_(GV)+1) :: &
+    a1_blk, &   ! a1 is the coupling between adjacent interfaces in the TKE,
                 ! velocity, and density equations [H ~> m or kg m-2]
-    c1_col      ! c1 is used in the tridiagonal (and similar) solvers [nondim].
+    c1_blk      ! c1 is used in the tridiagonal (and similar) solvers [nondim].
 
   real, dimension(merge(G%iecB-(G%isc-1)+2, CS%niblock, CS%niblock==0), &
                   merge(G%jecB-(G%jsc-1)+2, CS%njblock, CS%njblock==0)) :: &
@@ -827,7 +835,7 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
   !$omp &                            Idz, h_lay, dz_lay, u0xdz, v0xdz, T0xdz, S0xdz, &
   !$omp &                            kappa, tke, kappa_avg, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
   !$omp &                            I_dz_int, u, v, T, Sal, pressure, T_int, Sal_int, dbuoy_dT, dbuoy_dS, &
-  !$omp &                            dSpV_dT, dSpV_dS, rho_int, a1_col, c1_col, kc, kf, nzc_2d, f2_2d, do_col)
+  !$omp &                            dSpV_dT, dSpV_dS, rho_int, a1_blk, c1_blk, kc, kf, nzc_2d, f2_2d, do_col)
 
   if ((CS%id_N2_init>0) .or. CS%debug) diag_N2_init(:,:,:) = 0.0
   if ((CS%id_S2_init>0) .or. CS%debug) diag_S2_init(:,:,:) = 0.0
@@ -931,7 +939,7 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     enddo
 
     !$omp target teams loop collapse(2) &
-    !$omp & private(nzc, surface_pres, dz_in_lay, b1, d1, bd1, I, J, a1_col, c1_col) &
+    !$omp & private(nzc, surface_pres, dz_in_lay, b1, d1, bd1, I, J) &
     !$omp & reduction(max:nzc_max)
     do JJ=1,JJe ; do II=1,IIe
       I = IsbB + II - 1 ; J = JsbB + JJ - 1
@@ -1020,36 +1028,36 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
         !   Determine the velocities and thermodynamic tracers after eliminating massless layers
         ! and applying a time-step of background diffusion.
         if (nzc > 1) then
-          a1_col(2) = k0dt*I_dz_int(II,JJ,2)
-          b1 = 1.0 / (h_lay(II,JJ,1) + a1_col(2))
+          a1_blk(II,JJ,2) = k0dt*I_dz_int(II,JJ,2)
+          b1 = 1.0 / (h_lay(II,JJ,1) + a1_blk(II,JJ,2))
           u(II,JJ,1) = b1 * u0xdz(II,JJ,1) ; v(II,JJ,1) = b1 * v0xdz(II,JJ,1)
           T(II,JJ,1) = b1 * T0xdz(II,JJ,1) ; Sal(II,JJ,1) = b1 * S0xdz(II,JJ,1)
-          c1_col(2) = a1_col(2) * b1 ; d1 = h_lay(II,JJ,1) * b1 ! = 1 - c1
+          c1_blk(II,JJ,2) = a1_blk(II,JJ,2) * b1 ; d1 = h_lay(II,JJ,1) * b1 ! = 1 - c1
           do k=2,nzc-1
-            bd1 = h_lay(II,JJ,k) + d1*a1_col(k)
-            a1_col(k+1) = k0dt*I_dz_int(II,JJ,k+1)
-            b1 = 1.0 / (bd1 + a1_col(k+1))
-            u(II,JJ,k) = b1 * (u0xdz(II,JJ,k) + a1_col(k)*u(II,JJ,k-1))
-            v(II,JJ,k) = b1 * (v0xdz(II,JJ,k) + a1_col(k)*v(II,JJ,k-1))
-            T(II,JJ,k) = b1 * (T0xdz(II,JJ,k) + a1_col(k)*T(II,JJ,k-1))
-            Sal(II,JJ,k) = b1 * (S0xdz(II,JJ,k) + a1_col(k)*Sal(II,JJ,k-1))
-            c1_col(k+1) = a1_col(k+1) * b1 ; d1 = bd1 * b1 ! d1 = 1 - c1
+            bd1 = h_lay(II,JJ,k) + d1*a1_blk(II,JJ,k)
+            a1_blk(II,JJ,k+1) = k0dt*I_dz_int(II,JJ,k+1)
+            b1 = 1.0 / (bd1 + a1_blk(II,JJ,k+1))
+            u(II,JJ,k) = b1 * (u0xdz(II,JJ,k) + a1_blk(II,JJ,k)*u(II,JJ,k-1))
+            v(II,JJ,k) = b1 * (v0xdz(II,JJ,k) + a1_blk(II,JJ,k)*v(II,JJ,k-1))
+            T(II,JJ,k) = b1 * (T0xdz(II,JJ,k) + a1_blk(II,JJ,k)*T(II,JJ,k-1))
+            Sal(II,JJ,k) = b1 * (S0xdz(II,JJ,k) + a1_blk(II,JJ,k)*Sal(II,JJ,k-1))
+            c1_blk(II,JJ,k+1) = a1_blk(II,JJ,k+1) * b1 ; d1 = bd1 * b1 ! d1 = 1 - c1
           enddo
           ! rho or T and S have insulating boundary conditions, u & v use no-slip
           ! bottom boundary conditions (if kappa0 > 0).
           ! For no-slip bottom boundary conditions
-          b1 = 1.0 / ((h_lay(II,JJ,nzc) + d1*a1_col(nzc)) + k0dt*I_dz_int(II,JJ,nzc+1))
-          u(II,JJ,nzc) = b1 * (u0xdz(II,JJ,nzc) + a1_col(nzc)*u(II,JJ,nzc-1))
-          v(II,JJ,nzc) = b1 * (v0xdz(II,JJ,nzc) + a1_col(nzc)*v(II,JJ,nzc-1))
+          b1 = 1.0 / ((h_lay(II,JJ,nzc) + d1*a1_blk(II,JJ,nzc)) + k0dt*I_dz_int(II,JJ,nzc+1))
+          u(II,JJ,nzc) = b1 * (u0xdz(II,JJ,nzc) + a1_blk(II,JJ,nzc)*u(II,JJ,nzc-1))
+          v(II,JJ,nzc) = b1 * (v0xdz(II,JJ,nzc) + a1_blk(II,JJ,nzc)*v(II,JJ,nzc-1))
           ! For insulating boundary conditions
-          b1 = 1.0 / (h_lay(II,JJ,nzc) + d1*a1_col(nzc))
-          T(II,JJ,nzc) = b1 * (T0xdz(II,JJ,nzc) + a1_col(nzc)*T(II,JJ,nzc-1))
-          Sal(II,JJ,nzc) = b1 * (S0xdz(II,JJ,nzc) + a1_col(nzc)*Sal(II,JJ,nzc-1))
+          b1 = 1.0 / (h_lay(II,JJ,nzc) + d1*a1_blk(II,JJ,nzc))
+          T(II,JJ,nzc) = b1 * (T0xdz(II,JJ,nzc) + a1_blk(II,JJ,nzc)*T(II,JJ,nzc-1))
+          Sal(II,JJ,nzc) = b1 * (S0xdz(II,JJ,nzc) + a1_blk(II,JJ,nzc)*Sal(II,JJ,nzc-1))
           do k=nzc-1,1,-1
-            u(II,JJ,k) = u(II,JJ,k) + c1_col(k+1)*u(II,JJ,k+1)
-            v(II,JJ,k) = v(II,JJ,k) + c1_col(k+1)*v(II,JJ,k+1)
-            T(II,JJ,k) = T(II,JJ,k) + c1_col(k+1)*T(II,JJ,k+1)
-            Sal(II,JJ,k) = Sal(II,JJ,k) + c1_col(k+1)*Sal(II,JJ,k+1)
+            u(II,JJ,k) = u(II,JJ,k) + c1_blk(II,JJ,k+1)*u(II,JJ,k+1)
+            v(II,JJ,k) = v(II,JJ,k) + c1_blk(II,JJ,k+1)*v(II,JJ,k+1)
+            T(II,JJ,k) = T(II,JJ,k) + c1_blk(II,JJ,k+1)*T(II,JJ,k+1)
+            Sal(II,JJ,k) = Sal(II,JJ,k) + c1_blk(II,JJ,k+1)*Sal(II,JJ,k+1)
           enddo
         else
           ! This is correct, but probably unnecessary.
@@ -1379,16 +1387,280 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
   !$omp &                            Idz, h_lay, dz_lay, u0xdz, v0xdz, T0xdz, S0xdz, &
   !$omp &                            kappa, tke, kappa_avg, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
   !$omp &                            I_dz_int, u, v, T, Sal, pressure, T_int, Sal_int, dbuoy_dT, dbuoy_dS, &
-  !$omp &                            dSpV_dT, dSpV_dS, rho_int, a1_col, c1_col, kc, kf, nzc_2d, f2_2d, do_col)
+  !$omp &                            dSpV_dT, dSpV_dS, rho_int, a1_blk, c1_blk, kc, kf, nzc_2d, f2_2d, do_col)
 
 end subroutine Calc_kappa_shear_vertex
 
+
+!> This subroutine calculates shear-driven diffusivity and TKE in the columns of a block, as described for
+!! kappa_shear_block_core, working on them either in the order of the block or in a list that is sorted by depth.
+!!   With CS%column_order = 2, the columns with do_col true are listed and sorted by nzc, with the deepest first and
+!! columns with equal nzc in the order of the block.  The list is worked on in chunks of CS%pack_chunk columns, each
+!! of which is copied into block-like arrays that hold a single row of columns, passed to kappa_shear_block_core
+!! and then copied back.  Every column is worked on independently of the others, and the columns of the block that
+!! are not listed are not touched, so the order of the columns does not change the answers.  On a GPU, columns of
+!! similar depth in a warp reduce the idle time that is caused by the deepest column of the warp, and the
+!! columns that are land do not occupy any threads.
+subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS, hlay, dz_lay, I_dz_int, &
+                             kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
+                             CS, GV, US, nib, njb, iie, jje)
+  type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
+  type(unit_scale_type),   intent(in) :: US  !< A dimensional unit scaling type
+  type(Kappa_shear_CS),    intent(in) :: CS  !< The control structure returned by a previous call to
+                                             !! kappa_shear_init.
+  integer, intent(in) :: nib !< The first dimension of the block-sized arrays
+  integer, intent(in) :: njb !< The second dimension of the block-sized arrays
+  integer, intent(in) :: iie !< The number of columns of the block to work on in the first dimension
+  integer, intent(in) :: jje !< The number of columns of the block to work on in the second dimension
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: kappa    !< The time-weighted average of kappa [H Z T-1 ~> m2 s-1 or Pa s]
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: tke      !< The Turbulent Kinetic Energy per unit mass at
+                                          !! an interface [Z2 T-2 ~> m2 s-2].
+  real,         intent(in)    :: dt       !< Time increment [T ~> s].
+  integer, dimension(nib,njb), &
+                intent(in)    :: nzc      !< The number of active layers in each column.
+  real, dimension(nib,njb), &
+                intent(in)    :: f2       !< The square of the Coriolis parameter of each column [T-2 ~> s-2].
+  logical, dimension(nib,njb), &
+                intent(in)    :: do_col   !< True for the columns of the block to work on
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(in)    :: dbuoy_dT !< The derivative of buoyancy with respect to temperature
+                                          !! [H L T-2 ~> m s-2 degC-1 or m s-2 kg-1 m2]
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(in)    :: dbuoy_dS !< The derivative of buoyancy with respect to salinity
+                                          !! [H L T-2 ~> m s-2 ppt-1 or m s-2 kg-1 m2]
+  real, dimension(nib,njb,SZK_(GV)), &
+                intent(in)    :: hlay     !< The layer thickness [H ~> m or kg m-2]
+  real, dimension(nib,njb,SZK_(GV)), &
+                intent(in)    :: dz_lay   !< The geometric layer thickness in height units [Z ~> m]
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(in)    :: I_dz_int !< The inverse of the distance between velocity & density
+                                          !! points above and below an interface [Z-1 ~> m-1].
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: kappa_avg !< The time-weighted average of kappa [H Z T-1 ~> m2 s-1 or Pa s]
+  real, dimension(nib,njb,SZK_(GV)), &
+                intent(inout) :: u        !< On entry, the zonal velocity after eliminating massless layers
+                                          !! and applying background diffusion; on exit, the projected
+                                          !! zonal velocity [L T-1 ~> m s-1]
+  real, dimension(nib,njb,SZK_(GV)), &
+                intent(inout) :: v        !< On entry, the meridional velocity after eliminating massless
+                                          !! layers and applying background diffusion; on exit, the
+                                          !! projected meridional velocity [L T-1 ~> m s-1]
+  real, dimension(nib,njb,SZK_(GV)), &
+                intent(inout) :: T        !< On entry, the temperature after eliminating massless layers
+                                          !! and applying background diffusion; on exit, the projected
+                                          !! temperature [C ~> degC]
+  real, dimension(nib,njb,SZK_(GV)), &
+                intent(inout) :: Sal      !< On entry, the salinity after eliminating massless layers
+                                          !! and applying background diffusion; on exit, the projected
+                                          !! salinity [S ~> ppt]
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: tke_avg  !< The time-weighted average of TKE [Z2 T-2 ~> m2 s-2].
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: N2_init  !< The initial value of N2 [T-2 ~> s-2].
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: S2_init  !< The initial value of S2 [T-2 ~> s-2].
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: N2_mean  !< The time-weighted average of N2 [T-2 ~> s-2].
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: S2_mean  !< The time-weighted average of S2 [T-2 ~> s-2].
+
+  ! Local variables
+  integer, dimension(max(iie*jje,1)) :: col_ii ! The block i-index of each listed column
+  integer, dimension(max(iie*jje,1)) :: col_jj ! The block j-index of each listed column
+  integer, dimension(0:SZK_(GV)+1) :: n_nzc  ! The number of listed columns with each number of layers
+  integer, dimension(0:SZK_(GV)+1) :: pos_nzc ! The next position in the list for columns with each number of layers
+  integer :: nact   ! The number of columns in the list
+  integer :: nchunk ! The largest number of listed columns that are worked on in one call
+  integer :: nc     ! The number of listed columns that are worked on in this call
+  integer :: n0     ! The position in the list before the first column that is worked on in this call
+  integer :: II, jj ! Block-local 1-based i and j indices
+  integer :: nz_col ! The number of layers of a column, limited to the range of nzc [nondim]
+  integer :: pos ! A position in the list
+
+  if ((iie < 1) .or. (jje < 1)) return
+  if (CS%column_order == 0) then
+    call kappa_shear_block_core(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS, hlay, dz_lay, I_dz_int, &
+                                kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
+                                CS, GV, US, nib, njb, iie, jje)
+    return
+  endif
+
+  ! The columns are listed and sorted on the host, which needs the mask and the number of layers of the columns.
+  !$omp target update from(do_col, nzc)
+  ! Count the columns with each number of layers, and then place each column in the list by its number of layers.
+  n_nzc(:) = 0
+  do jj=1,jje ; do II=1,iie ; if (do_col(II,jj)) then
+    nz_col = min(max(nzc(II,jj), 0), SZK_(GV)+1) ; n_nzc(nz_col) = n_nzc(nz_col) + 1
+  endif ; enddo ; enddo
+  pos = 1
+  do nz_col=SZK_(GV)+1,0,-1 ; pos_nzc(nz_col) = pos ; pos = pos + n_nzc(nz_col) ; enddo
+  nact = pos - 1
+  do jj=1,jje ; do II=1,iie ; if (do_col(II,jj)) then
+    nz_col = min(max(nzc(II,jj), 0), SZK_(GV)+1)
+    col_ii(pos_nzc(nz_col)) = II ; col_jj(pos_nzc(nz_col)) = jj ; pos_nzc(nz_col) = pos_nzc(nz_col) + 1
+  endif ; enddo ; enddo
+  if (nact < 1) return
+
+  nchunk = CS%pack_chunk ; if (nchunk <= 0) nchunk = nact
+  do n0=0,nact-1,nchunk
+    nc = min(nchunk, nact-n0)
+    call kappa_shear_block_listed(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS, hlay, dz_lay, I_dz_int, &
+                                  kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
+                                  CS, GV, US, col_ii(n0+1:n0+nc), col_jj(n0+1:n0+nc), nc, nib, njb, iie, jje)
+  enddo ! n0-loop over chunks of the list
+end subroutine kappa_shear_block
+
+!> This subroutine calculates shear-driven diffusivity and TKE in a list of columns of a block by copying them
+!! into arrays that hold the listed columns in a single row, calling kappa_shear_block_core on those arrays
+!! and copying the results back into the columns of the block.
+subroutine kappa_shear_block_listed(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS, hlay, dz_lay, I_dz_int, &
+                                    kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
+                                    CS, GV, US, col_ii, col_jj, nact, nib, njb, iie, jje)
+  type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
+  type(unit_scale_type),   intent(in) :: US  !< A dimensional unit scaling type
+  type(Kappa_shear_CS),    intent(in) :: CS  !< The control structure returned by a previous call to
+                                             !! kappa_shear_init.
+  integer, intent(in) :: nib !< The first dimension of the block-sized arrays
+  integer, intent(in) :: njb !< The second dimension of the block-sized arrays
+  integer, intent(in) :: iie !< The number of columns of the block to work on in the first dimension
+  integer, intent(in) :: jje !< The number of columns of the block to work on in the second dimension
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: kappa    !< The time-weighted average of kappa [H Z T-1 ~> m2 s-1 or Pa s]
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: tke      !< The Turbulent Kinetic Energy per unit mass at
+                                          !! an interface [Z2 T-2 ~> m2 s-2].
+  real,         intent(in)    :: dt       !< Time increment [T ~> s].
+  integer, dimension(nib,njb), &
+                intent(in)    :: nzc      !< The number of active layers in each column.
+  real, dimension(nib,njb), &
+                intent(in)    :: f2       !< The square of the Coriolis parameter of each column [T-2 ~> s-2].
+  logical, dimension(nib,njb), &
+                intent(in)    :: do_col   !< True for the columns of the block to work on
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(in)    :: dbuoy_dT !< The derivative of buoyancy with respect to temperature
+                                          !! [H L T-2 ~> m s-2 degC-1 or m s-2 kg-1 m2]
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(in)    :: dbuoy_dS !< The derivative of buoyancy with respect to salinity
+                                          !! [H L T-2 ~> m s-2 ppt-1 or m s-2 kg-1 m2]
+  real, dimension(nib,njb,SZK_(GV)), &
+                intent(in)    :: hlay     !< The layer thickness [H ~> m or kg m-2]
+  real, dimension(nib,njb,SZK_(GV)), &
+                intent(in)    :: dz_lay   !< The geometric layer thickness in height units [Z ~> m]
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(in)    :: I_dz_int !< The inverse of the distance between velocity & density
+                                          !! points above and below an interface [Z-1 ~> m-1].
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: kappa_avg !< The time-weighted average of kappa [H Z T-1 ~> m2 s-1 or Pa s]
+  real, dimension(nib,njb,SZK_(GV)), &
+                intent(inout) :: u        !< On entry, the zonal velocity after eliminating massless layers
+                                          !! and applying background diffusion; on exit, the projected
+                                          !! zonal velocity [L T-1 ~> m s-1]
+  real, dimension(nib,njb,SZK_(GV)), &
+                intent(inout) :: v        !< On entry, the meridional velocity after eliminating massless
+                                          !! layers and applying background diffusion; on exit, the
+                                          !! projected meridional velocity [L T-1 ~> m s-1]
+  real, dimension(nib,njb,SZK_(GV)), &
+                intent(inout) :: T        !< On entry, the temperature after eliminating massless layers
+                                          !! and applying background diffusion; on exit, the projected
+                                          !! temperature [C ~> degC]
+  real, dimension(nib,njb,SZK_(GV)), &
+                intent(inout) :: Sal      !< On entry, the salinity after eliminating massless layers
+                                          !! and applying background diffusion; on exit, the projected
+                                          !! salinity [S ~> ppt]
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: tke_avg  !< The time-weighted average of TKE [Z2 T-2 ~> m2 s-2].
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: N2_init  !< The initial value of N2 [T-2 ~> s-2].
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: S2_init  !< The initial value of S2 [T-2 ~> s-2].
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: N2_mean  !< The time-weighted average of N2 [T-2 ~> s-2].
+  real, dimension(nib,njb,SZK_(GV)+1), &
+                intent(inout) :: S2_mean  !< The time-weighted average of S2 [T-2 ~> s-2].
+
+  integer, intent(in) :: nact !< The number of listed columns
+  integer, dimension(nact), intent(in) :: col_ii !< The block i-index of each listed column
+  integer, dimension(nact), intent(in) :: col_jj !< The block j-index of each listed column
+
+  ! Local variables
+  ! The listed columns of the block arrays, with the number of the column in the list as the first index.
+  real, dimension(nact,1,SZK_(GV)+1) :: &
+    kappa_p, &    ! The listed columns of kappa [H Z T-1 ~> m2 s-1 or Pa s]
+    tke_p, &      ! The listed columns of tke [Z2 T-2 ~> m2 s-2]
+    dbuoy_dT_p, & ! The listed columns of dbuoy_dT [H L T-2 ~> m s-2 degC-1 or m s-2 kg-1 m2]
+    dbuoy_dS_p, & ! The listed columns of dbuoy_dS [H L T-2 ~> m s-2 ppt-1 or m s-2 kg-1 m2]
+    I_dz_int_p, & ! The listed columns of I_dz_int [Z-1 ~> m-1]
+    kappa_avg_p, & ! The listed columns of kappa_avg [H Z T-1 ~> m2 s-1 or Pa s]
+    tke_avg_p, &  ! The listed columns of tke_avg [Z2 T-2 ~> m2 s-2]
+    N2_init_p, &  ! The listed columns of N2_init [T-2 ~> s-2]
+    S2_init_p, &  ! The listed columns of S2_init [T-2 ~> s-2]
+    N2_mean_p, &  ! The listed columns of N2_mean [T-2 ~> s-2]
+    S2_mean_p     ! The listed columns of S2_mean [T-2 ~> s-2]
+  real, dimension(nact,1,SZK_(GV)) :: &
+    hlay_p, &     ! The listed columns of hlay [H ~> m or kg m-2]
+    dz_lay_p, &   ! The listed columns of dz_lay [Z ~> m]
+    u_p, v_p, &   ! The listed columns of u and v [L T-1 ~> m s-1]
+    T_p, &        ! The listed columns of T [C ~> degC]
+    Sal_p         ! The listed columns of Sal [S ~> ppt]
+  integer, dimension(nact,1) :: nzc_p ! The listed columns of nzc
+  real, dimension(nact,1) :: f2_p     ! The listed columns of f2 [T-2 ~> s-2]
+  logical, dimension(nact,1) :: do_col_p ! The listed columns of do_col
+  integer :: n, K, nz
+  integer :: II, jj ! Block-local 1-based i and j indices of a listed column
+
+  nz = GV%ke
+  !$omp target enter data map(to: col_ii, col_jj)
+  !$omp target enter data map(alloc: kappa_p, tke_p, dbuoy_dT_p, dbuoy_dS_p, I_dz_int_p, kappa_avg_p, &
+  !$omp &                            tke_avg_p, N2_init_p, S2_init_p, N2_mean_p, S2_mean_p, &
+  !$omp &                            hlay_p, dz_lay_p, u_p, v_p, T_p, Sal_p, nzc_p, f2_p, do_col_p)
+  do concurrent( n=1:nact ) DO_LOCALITY(local(II, jj))
+    II = col_ii(n) ; jj = col_jj(n)
+    nzc_p(n,1) = nzc(II,jj) ; f2_p(n,1) = f2(II,jj) ; do_col_p(n,1) = do_col(II,jj)
+  enddo
+  do concurrent( K=1:nz+1, n=1:nact ) DO_LOCALITY(local(II, jj))
+    II = col_ii(n) ; jj = col_jj(n)
+    kappa_p(n,1,K) = kappa(II,jj,K) ; tke_p(n,1,K) = tke(II,jj,K)
+    dbuoy_dT_p(n,1,K) = dbuoy_dT(II,jj,K) ; dbuoy_dS_p(n,1,K) = dbuoy_dS(II,jj,K)
+    I_dz_int_p(n,1,K) = I_dz_int(II,jj,K) ; kappa_avg_p(n,1,K) = kappa_avg(II,jj,K)
+    tke_avg_p(n,1,K) = tke_avg(II,jj,K)
+    N2_init_p(n,1,K) = N2_init(II,jj,K) ; S2_init_p(n,1,K) = S2_init(II,jj,K)
+    N2_mean_p(n,1,K) = N2_mean(II,jj,K) ; S2_mean_p(n,1,K) = S2_mean(II,jj,K)
+  enddo
+  do concurrent( K=1:nz, n=1:nact ) DO_LOCALITY(local(II, jj))
+    II = col_ii(n) ; jj = col_jj(n)
+    hlay_p(n,1,K) = hlay(II,jj,K) ; dz_lay_p(n,1,K) = dz_lay(II,jj,K)
+    u_p(n,1,K) = u(II,jj,K) ; v_p(n,1,K) = v(II,jj,K) ; T_p(n,1,K) = T(II,jj,K) ; Sal_p(n,1,K) = Sal(II,jj,K)
+  enddo
+
+  call kappa_shear_block_core(kappa_p, tke_p, dt, nzc_p, f2_p, do_col_p, dbuoy_dT_p, dbuoy_dS_p, hlay_p, &
+                              dz_lay_p, I_dz_int_p, kappa_avg_p, u_p, v_p, T_p, Sal_p, tke_avg_p, &
+                              N2_init_p, S2_init_p, N2_mean_p, S2_mean_p, CS, GV, US, nact, 1, nact, 1)
+
+  do concurrent( K=1:nz+1, n=1:nact ) DO_LOCALITY(local(II, jj))
+    II = col_ii(n) ; jj = col_jj(n)
+    kappa(II,jj,K) = kappa_p(n,1,K) ; tke(II,jj,K) = tke_p(n,1,K)
+    kappa_avg(II,jj,K) = kappa_avg_p(n,1,K) ; tke_avg(II,jj,K) = tke_avg_p(n,1,K)
+    N2_init(II,jj,K) = N2_init_p(n,1,K) ; S2_init(II,jj,K) = S2_init_p(n,1,K)
+    N2_mean(II,jj,K) = N2_mean_p(n,1,K) ; S2_mean(II,jj,K) = S2_mean_p(n,1,K)
+  enddo
+  do concurrent( K=1:nz, n=1:nact ) DO_LOCALITY(local(II, jj))
+    II = col_ii(n) ; jj = col_jj(n)
+    u(II,jj,K) = u_p(n,1,K) ; v(II,jj,K) = v_p(n,1,K) ; T(II,jj,K) = T_p(n,1,K) ; Sal(II,jj,K) = Sal_p(n,1,K)
+  enddo
+
+  !$omp target exit data map(delete: kappa_p, tke_p, dbuoy_dT_p, dbuoy_dS_p, I_dz_int_p, kappa_avg_p, &
+  !$omp &                            tke_avg_p, N2_init_p, S2_init_p, N2_mean_p, S2_mean_p, &
+  !$omp &                            hlay_p, dz_lay_p, u_p, v_p, T_p, Sal_p, nzc_p, f2_p, do_col_p)
+  !$omp target exit data map(delete: col_ii, col_jj)
+end subroutine kappa_shear_block_listed
 
 !> This subroutine calculates shear-driven diffusivity and TKE in the columns of a block by calling
 !! kappa_shear_segment for segments of the rows of the block in a single loop that is offloaded to
 !! GPUs.  It holds the work space of kappa_shear_segment in block-sized arrays, so the memory it
 !! uses scales with the block size.
-subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS, hlay, dz_lay, I_dz_int, &
+subroutine kappa_shear_block_core(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS, hlay, dz_lay, I_dz_int, &
                              kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
                              CS, GV, US, nib, njb, iie, jje)
   type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
@@ -1581,7 +1853,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   !$omp &                            valid_dt, refining, mixing, use_col, do_Newton, abort_Newton, &
   !$omp &                            within_tolerance, check_Newton, iterating, going)
 
-end subroutine kappa_shear_block
+end subroutine kappa_shear_block_core
 
 !> This subroutine calculates shear-driven diffusivity and TKE in the columns of a segment of a row
 !! of a block.  It steps through the levels and the iterations of all of the columns of the segment
@@ -3294,6 +3566,7 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
   logical :: enable_bugs  ! If true, the defaults for recently added bug-fix flags are set to
                           ! recreate the bugs, or if false bugs are only used if actively selected.
   logical :: just_read ! If true, this module is not used, so only read the parameters.
+  character(len=24) :: mesg ! A string holding the value of a parameter for an error message.
 #ifdef __NVCOMPILER_OPENMP_GPU
   !   On the device the whole domain is taken as a single block, so that every column is an
   ! independent task in one kernel launch.
@@ -3302,6 +3575,9 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
   !   Each segment of a row of a block is worked through by one thread on the device, so the default
   ! segment is a single column.
   integer, parameter :: default_segment_width = 1 !< Default segment width [nondim].
+  !   Working on the columns in a list sorted by depth gives the columns that share a warp similar amounts
+  ! of work, and leaves out the land columns.
+  integer, parameter :: default_column_order = 2 !< Default column order [nondim].
 #else
   !   A block that is 17 columns wide (one default segment of 16 columns plus the column of overlap that the
   ! vertex scheme needs) keeps the per-column working arrays of a block in the cache on the CPU.
@@ -3310,6 +3586,9 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
   !   On the CPU the iterations of a few adjacent columns are worked through together, so that they
   ! can be vectorized while sharing cache lines.
   integer, parameter :: default_segment_width = 16 !< Default segment width [nondim].
+  !   The vectorized segments of a block are already filled with neighboring columns, so the columns are
+  ! worked on in the order of the block.
+  integer, parameter :: default_column_order = 0 !< Default column order [nondim].
 #endif
   ! This include declares and sets the variable "version".
 # include "version_variable.h"
@@ -3359,6 +3638,33 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
                  "shear-driven mixing calculations are worked through together.  0 uses the "//&
                  "whole row of a block.  This does not change answers.", &
                  default=default_segment_width, layoutParam=.true., do_not_log=just_read)
+  call get_param(param_file, mdl, "KAPPA_SHEAR_COLUMN_ORDER", CS%column_order, &
+                 "The order in which the columns of a block are worked on in the shear-driven mixing "//&
+                 "calculations.  0 works on them in the order of the block.  2 lists the columns that "//&
+                 "are not land, sorts the list by the number of layers of each column with the "//&
+                 "deepest first, and works on the list as a single row of columns, which gives the "//&
+                 "columns that are worked on together similar amounts of work.  The value 1 is not "//&
+                 "used.  This does not change answers.", &
+                 units="nondim", default=default_column_order, layoutParam=.true., do_not_log=just_read)
+  call get_param(param_file, mdl, "KAPPA_SHEAR_PACK_CHUNK", CS%pack_chunk, &
+                 "The largest number of listed columns that are worked on in one call when "//&
+                 "KAPPA_SHEAR_COLUMN_ORDER is 2, or 0 to work on all of the columns of a block "//&
+                 "in one call.  A column order of 2 copies the listed columns into extra arrays "//&
+                 "(on the device, if there is one) that take about 136 bytes per layer for each "//&
+                 "listed column that is worked on in one call, so a positive value bounds the "//&
+                 "extra memory.  This does not change answers.", &
+                 units="nondim", default=0, layoutParam=.true., &
+                 do_not_log=just_read.or.(CS%column_order==0))
+  if ((CS%column_order /= 0) .and. (CS%column_order /= 2)) then
+    write(mesg, '(i0)') CS%column_order
+    call MOM_error(FATAL, "MOM_kappa_shear.F90, kappa_shear_init: KAPPA_SHEAR_COLUMN_ORDER = "//trim(mesg)//&
+                   " is not supported; use 0 for the order of the block or 2 for columns sorted by depth.")
+  endif
+  if (CS%pack_chunk < 0) then
+    write(mesg, '(i0)') CS%pack_chunk
+    call MOM_error(FATAL, "MOM_kappa_shear.F90, kappa_shear_init: KAPPA_SHEAR_PACK_CHUNK = "//trim(mesg)//&
+                   " is negative; use 0 to work on all of the columns of a block in one call.")
+  endif
   if (CS%niblock < 0) call MOM_error(FATAL, "KAPPA_SHEAR_NIBLOCK must be nonnegative; "//&
                                             "use 0 to select the full computational domain.")
   if (CS%njblock < 0) call MOM_error(FATAL, "KAPPA_SHEAR_NJBLOCK must be nonnegative; "//&
