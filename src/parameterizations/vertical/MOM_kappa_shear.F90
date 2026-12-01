@@ -796,6 +796,8 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
                                ! is room, to supply the II+1 that the corner interpolation reads.
   integer :: JebB_read         ! Last J index filled into the block, as IebB_read but in J.
   integer :: IIe, JJe          ! Valid block-local end bounds for face-indexed loops.
+  integer :: IIe_pad           ! IIe rounded up to a whole number of segments, if there is room, so that the
+                               ! lanes of the last vector of each row are columns that are not worked on.
   integer :: ii, jj            ! Block-local 1-based i and j indices
   integer :: nzc_max           ! Max value of nzc across all columns
 
@@ -831,7 +833,11 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
   if ((CS%id_S2_init>0) .or. CS%debug) diag_S2_init(:,:,:) = 0.0
   if (CS%id_N2_mean>0) diag_N2_mean(:,:,:) = 0.0
   if (CS%id_S2_mean>0) diag_S2_mean(:,:,:) = 0.0
-  kappa_vertex(:,:,:) = 0.0
+  ! Zero kappa_vertex where it is used, which is on the device when it is offloaded, rather than with an array
+  ! assignment that only sets the host copy.
+  do concurrent (K=1:nz+1, J=G%JsdB:G%JedB, I=G%IsdB:G%IedB)
+    kappa_vertex(I,J,K) = 0.0
+  enddo
 
   ! The blocks stride by delta_i and delta_j rather than by the block size, because
   ! the corner interpolation reads the ii+1 and jj+1 neighbours of h_at_v and h_at_u;
@@ -1143,10 +1149,20 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
                        (G%mask2dCv(i,J) + G%mask2dCv(i+1,J)) > 0.0)
       f2_2d(II,JJ) = G%Coriolis2Bu(I,J)
     enddo
+    ! Pad each row to a whole number of segments with columns that are not worked on, so that the lanes of
+    ! the last segment of a row are all in the vector body of the column loops.  The guard avoids a zero-trip
+    ! do concurrent over a section that starts past the end of the array, which fails on some device compilers.
+    IIe_pad = IIe
+    if (CS%segment_width > 0) IIe_pad = min(nIIB, CS%segment_width*((IIe + CS%segment_width - 1) / CS%segment_width))
+    if (IIe_pad > IIe) then
+      do concurrent( JJ=1:JJe, II=IIe+1:IIe_pad )
+        do_col(II,JJ) = .false. ; nzc_2d(II,JJ) = 0 ; f2_2d(II,JJ) = 0.0
+      enddo
+    endif
 
     call kappa_shear_block(kappa, tke, dt, nzc_2d, f2_2d, do_col, dbuoy_dT, dbuoy_dS, h_lay, dz_lay, &
                            I_dz_int, kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
-                           CS, GV, US, nIIB, nJJB, IIe, JJe)
+                           CS, GV, US, nIIB, nJJB, IIe_pad, JJe)
 
     do concurrent( JJ=1:JJe, II=1:IIe ) DO_LOCALITY(local(nzc, I, J))
       I = IsbB + II - 1 ; J = JsbB + JJ - 1
@@ -1855,6 +1871,8 @@ pure subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS,
                            ! the resolution is 1/2^dt_refinements.
   integer :: nz_max     ! The largest number of layers of the columns worked on
   integer :: k_lo, k_hi ! The range of interfaces worked on by any column of the segment in a loop
+  integer :: k_lim      ! The deepest layer of the columns of the segment that limit their time step, or 0
+  integer :: k_mix      ! The deepest interface of the columns of the segment that are mixing, or 0
   integer :: II, k, nz, itt, itt_dt
 
   Ri_crit = CS%Rino_crit
@@ -2047,7 +2065,9 @@ pure subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS,
       endif
       searching(II,jj) = limit_dt(II,jj)
     enddo
-    do K=2,nz_max ; do II=iis,iie ; if (limit_dt(II,jj)) then ; if (K <= nzc(II,jj)) then
+    k_lim = 0
+    do II=iis,iie ; if (limit_dt(II,jj)) k_lim = max(k_lim, nzc(II,jj)) ; enddo
+    do K=2,k_lim ; do II=iis,iie ; if (limit_dt(II,jj)) then ; if (K <= nzc(II,jj)) then
       tol_max(II,jj,K) = kappa_src(II,jj,K) + tol_dksrc * local_src(II,jj,K)
       tol_min(II,jj,K) = kappa_src(II,jj,K) - tol_dksrc_low * local_src(II,jj,K)
       tol_chg(II,jj,K) = tol2 * local_src_avg(II,jj,K)
@@ -2183,15 +2203,17 @@ pure subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS,
     do II=iis,iie ; if (limit_dt(II,jj)) then
       dt_now(II,jj) = min(dt_test(II,jj)*(1.0+CS%kappa_tol_err)+dt_inc(II,jj), dt_rem(II,jj))
     endif ; enddo
-    do K=2,nz_max ; do II=iis,iie ; if (limit_dt(II,jj)) then ; if (K <= nzc(II,jj)) then
+    do K=2,k_lim ; do II=iis,iie ; if (limit_dt(II,jj)) then ; if (K <= nzc(II,jj)) then
       local_src_avg(II,jj,K) = local_src_avg(II,jj,K) + dt_now(II,jj) * local_src(II,jj,K)
     endif ; endif ; enddo ; enddo
 
     ! The state has already been projected forward. Now find new values of kappa.
 
+    k_mix = 0
     do II=iis,iie
       mixing(II,jj) = .false.
       if (active(II,jj)) mixing(II,jj) = .not.(ke_kappa(II,jj) < ks_kappa(II,jj))
+      if (mixing(II,jj)) k_mix = max(k_mix, nzc(II,jj)+1)
     enddo
 
     ! There is no mixing now in the columns without any nonzero kappa, and will not be again.
@@ -2213,7 +2235,7 @@ pure subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS,
                  dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, mixing, &
                  c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iis, iie, jj, ks_int=ks_kappa, ke_int=ke_kappa)
 
-    do K=1,nz_max+1 ; do II=iis,iie ; if (mixing(II,jj)) then ; if (K <= nzc(II,jj)+1) then
+    do K=1,k_mix ; do II=iis,iie ; if (mixing(II,jj)) then ; if (K <= nzc(II,jj)+1) then
       K_Q_tmp(II,jj,K) = K_Q(II,jj,K)
     endif ; endif ; enddo ; enddo
     call find_kappa_tke_segment(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
@@ -2225,7 +2247,7 @@ pure subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS,
     do II=iis,iie ; if (mixing(II,jj)) then
       ks_kappa(II,jj) = GV%ke+1 ; ke_kappa(II,jj) = 0
     endif ; enddo
-    do K=1,nz_max+1 ; do II=iis,iie ; if (mixing(II,jj)) then ; if (K <= nzc(II,jj)+1) then
+    do K=1,k_mix ; do II=iis,iie ; if (mixing(II,jj)) then ; if (K <= nzc(II,jj)+1) then
       kappa_mid(II,jj,K) = 0.5*(kappa_out(II,jj,K) + kappa_pred(II,jj,K))
       if ((kappa_mid(II,jj,K) > 0.0) .and. (K<ks_kappa(II,jj))) ks_kappa(II,jj) = K
       if (kappa_mid(II,jj,K) > 0.0) ke_kappa(II,jj) = K
@@ -2244,7 +2266,7 @@ pure subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS,
     do II=iis,iie ; if (mixing(II,jj)) then
       dt_wt(II,jj) = dt_now(II,jj) / dt ; dt_rem(II,jj) = dt_rem(II,jj) - dt_now(II,jj)
     endif ; enddo
-    do K=1,nz_max+1 ; do II=iis,iie ; if (mixing(II,jj)) then ; if (K <= nzc(II,jj)+1) then
+    do K=1,k_mix ; do II=iis,iie ; if (mixing(II,jj)) then ; if (K <= nzc(II,jj)+1) then
       kappa_mid(II,jj,K) = 0.5*(kappa_out(II,jj,K) + kappa_pred(II,jj,K))
       kappa_avg(II,jj,K) = kappa_avg(II,jj,K) + kappa_mid(II,jj,K)*dt_wt(II,jj)
       tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_wt(II,jj)*0.5*(tke_pred(II,jj,K) + tke(II,jj,K))
@@ -2370,6 +2392,9 @@ pure subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc
     endif
   enddo
 
+  ! The next three loops index each column at its own first or last level, so a vector version would need gathers
+  ! and scatters that cost more than running the columns one at a time.
+  !DIR$ NOVECTOR
   do II=iis,iie ; if (ks(II,jj) <= ke(II,jj)) then ; if (dt(II,jj) > 0.0) then
     k = ks(II,jj)
     a_b(II,jj) = dt(II,jj)*(kappa(II,jj,k+1)*I_dz_int(II,jj,k+1))
@@ -2393,6 +2418,7 @@ pure subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc
       Sal(II,jj,k) = b1 * (dz(II,jj,k)*S0(II,jj,k) + a_a*Sal(II,jj,k-1))
     endif ; endif
   enddo ; enddo
+  !DIR$ NOVECTOR
   do II=iis,iie ; if (ks(II,jj) <= ke(II,jj)) then ; if (dt(II,jj) > 0.0) then
     kb = ke(II,jj) ; nz = nzc(II,jj)
     !   T and S have insulating boundary conditions, u & v use no-slip
@@ -2440,6 +2466,7 @@ pure subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc
   enddo ; enddo
 
   ! Store the squared shear and the buoyancy frequency at interfaces
+  !DIR$ NOVECTOR
   do II=iis,iie ; if (ks(II,jj) <= ke(II,jj)) then
     k = ks(II,jj) ; kb = ke(II,jj) ; nz = nzc(II,jj)
     S2(II,jj,1) = 0.0 ; S2(II,jj,nz+1) = 0.0
@@ -2643,6 +2670,8 @@ pure subroutine find_kappa_tke_segment(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_
   logical, parameter :: tke_noflux_top_BC = .false.    ! that are applied to the TKE equations.
   logical :: any_iterating ! True if any column of the segment is still iterating
   logical :: any_going  ! True if any column of the segment is still in a loop that it may leave early
+  logical :: fail_N, fail_t, fail_Q ! True if a column fails the Newton, the tolerance or the TKE test at a level
+  logical :: dN         ! True if a column is using Newton's method on entry to the tests at a level
   integer :: k_lo, k_hi ! The range of interfaces worked on by any column of the segment in a loop
   integer :: nz_max     ! The largest number of layers of the columns worked on
   integer :: ke_tke_max ! The largest value of ke_tke of the columns using separate steps
@@ -3158,38 +3187,42 @@ pure subroutine find_kappa_tke_segment(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_
       do II=iis,iie
         if (going(II,jj) .and. (K >= min(ks_kappa(II,jj),ks_kappa_prev(II,jj))) .and. &
             (K <= max(ke_kappa(II,jj),ke_kappa_prev(II,jj)))) then
+          ! A column is still going when it gets here, and each exit of the tests below ends its scan, so the
+          ! outcomes are evaluated for every column and combined by logic that gives the same state as leaving
+          ! the scan at the first failed test, which lets the loop over columns vectorize.
+          kappa_mean = kappa0 + (kappa(II,jj,K) - 0.5*dK(II,jj,K))
+          fail_t = (abs(dK(II,jj,K)) > tol_err * kappa_mean)
           if (check_Newton(II,jj)) then
-            kappa_mean = kappa0 + (kappa(II,jj,K) - 0.5*dK(II,jj,K))
-            if (abs(dK(II,jj,K)) > Newton_test(II,jj) * kappa_mean) then
-              if (do_Newton(II,jj)) abort_Newton(II,jj) = .true.
-              within_tolerance(II,jj) = .false. ; do_Newton(II,jj) = .false. ; going(II,jj) = .false. ; cycle
-            elseif (abs(dK(II,jj,K)) > tol_err * kappa_mean) then
-              within_tolerance(II,jj) = .false.
-              if (.not.do_Newton(II,jj)) then ; going(II,jj) = .false. ; cycle ; endif
-            endif
-            if (abs(dQ(II,jj,K)) > Newton_test(II,jj)*(tke(II,jj,K) - 0.5*dQ(II,jj,K))) then
-              if (do_Newton(II,jj)) abort_Newton(II,jj) = .true.
-              do_Newton(II,jj) = .false. ; if (.not.within_tolerance(II,jj)) going(II,jj) = .false.
-            endif
+            fail_N = (abs(dK(II,jj,K)) > Newton_test(II,jj) * kappa_mean)
+            fail_Q = (abs(dQ(II,jj,K)) > Newton_test(II,jj)*(tke(II,jj,K) - 0.5*dQ(II,jj,K)))
+            dN = do_Newton(II,jj)
+            ! Test dQ unless the dK test has already ended this column's scan.
+            fail_Q = fail_Q .and. .not.(fail_N .or. (fail_t .and. .not.dN))
+            abort_Newton(II,jj) = abort_Newton(II,jj) .or. (dN .and. (fail_N .or. fail_Q))
+            within_tolerance(II,jj) = within_tolerance(II,jj) .and. .not.(fail_N .or. fail_t)
+            do_Newton(II,jj) = dN .and. .not.(fail_N .or. fail_Q)
+            going(II,jj) = .not.(fail_N .or. (fail_t .and. .not.dN) .or. &
+                                 (fail_Q .and. .not.within_tolerance(II,jj)))
           else
-            if (abs(dK(II,jj,K)) > tol_err * (kappa0 + (kappa(II,jj,K) - 0.5*dK(II,jj,K)))) then
-              within_tolerance(II,jj) = .false. ; going(II,jj) = .false.
-            endif
+            within_tolerance(II,jj) = within_tolerance(II,jj) .and. .not.fail_t
+            going(II,jj) = .not.fail_t
           endif
         endif
       enddo
     enddo
 
+    k_hi = 0
     do II=iis,iie
       going(II,jj) = (iterating(II,jj) .and. abort_Newton(II,jj))
       if (going(II,jj)) then
+        k_hi = max(k_hi, nzc(II,jj))
         do_Newton(II,jj) = .false. ; abort_Newton(II,jj) = .false.
         ! We went to Newton too quickly last time, so restrict the tolerance.
         Newton_err(II,jj) = 0.5*Newton_err(II,jj)
         ke_kappa_prev(II,jj) = nzc(II,jj)
       endif
     enddo
-    do K=2,nz_max ; do II=iis,iie ; if (going(II,jj)) then ; if (K <= nzc(II,jj)) then
+    do K=2,k_hi ; do II=iis,iie ; if (going(II,jj)) then ; if (K <= nzc(II,jj)) then
       K_Q(II,jj,K) = kappa(II,jj,K) / max(TKE(II,jj,K), TKE_min)
     endif ; endif ; enddo ; enddo
 
@@ -3199,7 +3232,9 @@ pure subroutine find_kappa_tke_segment(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_
   enddo
 
   ! The columns that are still using Newton's method need K_Q to be calculated.
-  do K=1,nz_max+1 ; do II=iis,iie ; if (do_Newton(II,jj)) then ; if (K <= nzc(II,jj)+1) then
+  k_hi = 0
+  do II=iis,iie ; if (do_Newton(II,jj)) k_hi = max(k_hi, nzc(II,jj)+1) ; enddo
+  do K=1,k_hi ; do II=iis,iie ; if (do_Newton(II,jj)) then ; if (K <= nzc(II,jj)+1) then
     if (K <= ks_kappa(II,jj)-1) then
       K_Q(II,jj,K) = 0.0
     elseif (K <= ke_kappa(II,jj)) then
@@ -3268,9 +3303,9 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
   ! segment is a single column.
   integer, parameter :: default_segment_width = 1 !< Default segment width [nondim].
 #else
-  !   A block size of 1 in both horizontal directions reduces the per-column working arrays to a
-  ! single column, which is how this scheme is posed on the CPU.
-  integer, parameter :: default_niblock = 0 !< Default i block size [nondim].
+  !   A block that is 17 columns wide (one default segment of 16 columns plus the column of overlap that the
+  ! vertex scheme needs) keeps the per-column working arrays of a block in the cache on the CPU.
+  integer, parameter :: default_niblock = 17 !< Default i block size [nondim].
   integer, parameter :: default_njblock = 1 !< Default j block size [nondim].
   !   On the CPU the iterations of a few adjacent columns are worked through together, so that they
   ! can be vectorized while sharing cache lines.
@@ -3311,13 +3346,13 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
                  default=.false., do_not_log=just_read)
   call get_param(param_file, mdl, "KAPPA_SHEAR_NIBLOCK", CS%niblock, &
                  "The i-direction block size used to hold the per-column working arrays in the "//&
-                 "shear-driven mixing calculations.  The default 0 setting dynamically uses the "//&
+                 "shear-driven mixing calculations.  A setting of 0 dynamically uses the "//&
                  "full computational domain width.", &
                  default=default_niblock, layoutParam=.true.)
   call get_param(param_file, mdl, "KAPPA_SHEAR_NJBLOCK", CS%njblock, &
                  "The j-direction block size used to hold the per-column working arrays in the "//&
-                 "shear-driven mixing calculations.  The default 0 setting dynamically uses the "//&
-                 "full computational domain width.", &
+                 "shear-driven mixing calculations.  A setting of 0 dynamically uses the "//&
+                 "full computational domain height.", &
                  default=default_njblock, layoutParam=.true.)
   call get_param(param_file, mdl, "KAPPA_SHEAR_SEGMENT_WIDTH", CS%segment_width, &
                  "The number of adjacent columns in a row of a block whose iterations in the "//&
