@@ -709,18 +709,18 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     diag_S2_mean, & ! Diagnostic of S2 averaged over the timestep applied [T-2 ~> s-2]
     kappa_vertex    ! Diffusivity at interfaces and vertices [H Z T-1 ~> m2 s-1 or Pa s]
 
-  real, dimension(merge(G%iecB-(G%isc-1)+2, CS%niblock, CS%niblock==0), &
-                  merge(G%jecB-(G%jsc-1)+2, CS%njblock, CS%njblock==0), SZK_(GV)) :: &
-    dz_3d, &        ! Vertical distance between interface heights [Z ~> m], block-local, with the
-                    ! same one-column/row overlap as h_at_u and h_at_v to support the corner reads.
+  real, dimension(G%iecB-(G%isc-1)+2, G%jecB-(G%jsc-1)+2, SZK_(GV)) :: &
+    dz_3d, &        ! Vertical distance between interface heights [Z ~> m], over the whole domain, with
+                    ! one more column and row than the vertices to support the corner reads.
     h_at_u, &       ! A mask-weighted thickness interpolated to u-points [H ~> m or kg m-2]
-    h_at_v, &       ! A mask-weighted thickness interpolated to v-points [H ~> m or kg m-2]
-    h_vrt           ! h interpolated to vertices [H ~> m or kg m-2].
-  real, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock-1, CS%niblock==0), &
-                  merge(G%jecB-(G%jsc-1)+1, CS%njblock-1, CS%njblock==0), SZK_(GV)) :: &
+    h_at_v          ! A mask-weighted thickness interpolated to v-points [H ~> m or kg m-2]
+  real, dimension(G%iecB-(G%isc-1)+1, G%jecB-(G%jsc-1)+1, SZK_(GV)) :: &
+    h_vrt, &        ! h interpolated to vertices [H ~> m or kg m-2].
     dz_vrt, &       ! Vertical distance between interface heights [Z ~> m].
     u_vrt, v_vrt, & ! u_in and v_in interpolated to vertices [L T-1 ~> m s-1].
-    T_vrt, S_vrt, rho_vrt, & ! T [C ~> degC], S [S ~> ppt], and rho [R ~> kg m-3] at vertices.
+    T_vrt, S_vrt, rho_vrt ! T [C ~> degC], S [S ~> ppt], and rho [R ~> kg m-3] at vertices.
+  real, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock, CS%niblock==0), &
+                  merge(G%jecB-(G%jsc-1)+1, CS%njblock, CS%njblock==0), SZK_(GV)) :: &
     Idz, &      ! The inverse of the thickness of the merged layers [H-1 ~> m2 kg-1].
     h_lay, &    ! The layer thickness [H ~> m or kg m-2]
     dz_lay, &   ! The geometric layer thickness in height units [Z ~> m]
@@ -728,8 +728,8 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     v0xdz, &    ! The initial meridional velocity times dz [H L T-1 ~> m2 s-1 or kg m-1 s-1]
     T0xdz, &    ! The initial temperature times dz [C H ~> degC m or degC kg m-2]
     S0xdz       ! The initial salinity times dz [S H ~> ppt m or ppt kg m-2]
-  real, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock-1, CS%niblock==0), &
-                  merge(G%jecB-(G%jsc-1)+1, CS%njblock-1, CS%njblock==0), SZK_(GV)+1) :: &
+  real, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock, CS%niblock==0), &
+                  merge(G%jecB-(G%jsc-1)+1, CS%njblock, CS%njblock==0), SZK_(GV)+1) :: &
     kappa, &    ! The shear-driven diapycnal diffusivity at an interface [H Z T-1 ~> m2 s-1 or Pa s]
     tke, &      ! The Turbulent Kinetic Energy per unit mass at an interface [Z2 T-2 ~> m2 s-2].
     kappa_avg, & ! The time-weighted average of kappa [H Z T-1 ~> m2 s-1 or Pa s]
@@ -755,15 +755,15 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     tke_full, & ! tke mapped back to the original interfaces [Z2 T-2 ~> m2 s-2].
     kf          ! The fractional weight of interface kc+1 for
                 ! interpolating back to the original index space [nondim].
-  real, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock-1, CS%niblock==0), &
-                  merge(G%jecB-(G%jsc-1)+1, CS%njblock-1, CS%njblock==0), SZK_(GV)+1) :: &
+  real, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock, CS%niblock==0), &
+                  merge(G%jecB-(G%jsc-1)+1, CS%njblock, CS%njblock==0), SZK_(GV)+1) :: &
     c1          ! c1 is used in the tridiagonal (and similar) solvers [nondim].
 
-  real, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock-1, CS%niblock==0), &
-                  merge(G%jecB-(G%jsc-1)+1, CS%njblock-1, CS%njblock==0)) :: &
+  real, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock, CS%niblock==0), &
+                  merge(G%jecB-(G%jsc-1)+1, CS%njblock, CS%njblock==0)) :: &
     f2_2d       ! The squared Coriolis parameter of each column [T-2 ~> s-2].
-  logical, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock-1, CS%niblock==0), &
-                     merge(G%jecB-(G%jsc-1)+1, CS%njblock-1, CS%njblock==0)) :: &
+  logical, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock, CS%niblock==0), &
+                     merge(G%jecB-(G%jsc-1)+1, CS%njblock, CS%njblock==0)) :: &
     do_col      ! True for the columns with any open adjacent velocity points
   real :: surface_pres  ! The top surface pressure [R L2 T-2 ~> Pa].
 
@@ -787,13 +787,13 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
   logical :: use_temperature  !  If true, temperature and salinity have been
                         ! allocated and are being used as state variables.
 
-  integer, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock-1, CS%niblock==0), &
-                     merge(G%jecB-(G%jsc-1)+1, CS%njblock-1, CS%njblock==0), SZK_(GV)+1) :: &
+  integer, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock, CS%niblock==0), &
+                     merge(G%jecB-(G%jsc-1)+1, CS%njblock, CS%njblock==0), SZK_(GV)+1) :: &
     kc                  ! The index map between the original
                         ! interfaces and the interfaces with massless layers
                         ! merged into nearby massive layers.
-  integer, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock-1, CS%niblock==0), &
-                     merge(G%jecB-(G%jsc-1)+1, CS%njblock-1, CS%njblock==0)) :: &
+  integer, dimension(merge(G%iecB-(G%isc-1)+1, CS%niblock, CS%niblock==0), &
+                     merge(G%jecB-(G%jsc-1)+1, CS%njblock, CS%njblock==0)) :: &
     nzc_2d              ! The number of layers in each column after massless layers
                         ! have been merged into nearby massive layers.
   integer, dimension(3,2) :: EOSdom  ! The 1-based domain of indices for the density derivatives
@@ -804,14 +804,12 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
   real :: H_tiny        ! A sub-roundoff thickness to use in the denominator when calculating
                         ! thickness-weighted averages [H ~> m or kg m-2]
   integer :: IsB, IeB, JsB, JeB, i, j, k, nz, nzc
-  integer :: nIIB, nJJB ! The block sizes actually used, with 0 resolved to the full domain.
-  integer :: delta_i, delta_j  ! The block strides, one less than the block sizes because
-                               ! consecutive blocks overlap by a column and a row.
-  integer :: IsbB, IebB        ! I-block bounds written by the current block.
-  integer :: JsbB, JebB        ! J-block bounds written by the current block.
-  integer :: IebB_read         ! Last I index filled into the block, one beyond IebB where there
-                               ! is room, to supply the II+1 that the corner interpolation reads.
-  integer :: JebB_read         ! Last J index filled into the block, as IebB_read but in J.
+  integer :: nIV, nJV   ! The numbers of columns and rows of vertices in the whole domain.
+  integer :: nIIB, nJJB ! The block sizes in vertices actually used, with 0 resolved to the full domain.
+  integer :: IsbB, IebB        ! I-block bounds of the vertices worked on by the current block.
+  integer :: JsbB, JebB        ! J-block bounds of the vertices worked on by the current block.
+  integer :: iv0, jv0          ! The offsets of the current block in the whole-domain vertex arrays.
+  integer :: iv, jv            ! The indices of a vertex in the whole-domain vertex arrays.
   integer :: IIe, JJe          ! Valid block-local end bounds for face-indexed loops.
   integer :: ii, jj            ! Block-local 1-based i and j indices
   integer :: nzc_max           ! Max value of nzc across all columns
@@ -819,11 +817,9 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
   ! Diagnostics that should be deleted?
   isB = G%isc-1 ; ieB = G%iecB ; jsB = G%jsc-1 ; jeB = G%jecB ; nz = GV%ke
 
-  !   Consecutive blocks overlap by one column and row, so only nIIB-1 by nJJB-1
-  ! vertices are written per block.
-  nIIB = merge(IeB-IsB+2, CS%niblock, CS%niblock==0)
-  nJJB = merge(JeB-JsB+2, CS%njblock, CS%njblock==0)
-  delta_i = nIIB - 1 ; delta_j = nJJB - 1
+  nIV = IeB-IsB+1 ; nJV = JeB-JsB+1
+  nIIB = merge(nIV, CS%niblock, CS%niblock==0)
+  nJJB = merge(nJV, CS%njblock, CS%njblock==0)
 
   use_temperature = associated(tv%T)
 
@@ -853,83 +849,83 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     kappa_vertex(I,J,K) = 0.0
   enddo
 
-  ! The blocks stride by delta_i and delta_j rather than by the block size, because
-  ! the corner interpolation reads the ii+1 and jj+1 neighbours of h_at_v and h_at_u;
-  do JsbB=JsB,JeB,delta_j ; do IsbB=IsB,IeB,delta_i
-    IebB = min(IsbB + delta_i - 1, IeB)
-    JebB = min(JsbB + delta_j - 1, JeB)
-    IebB_read = min(IsbB + nIIB - 1, IeB+1)
-    JebB_read = min(JsbB + nJJB - 1, JeB+1)
-    IIe = IebB - IsbB + 1 ; JJe = JebB - JsbB + 1
+  !   Interpolate the thicknesses, velocities and tracers to the vertices over the whole domain at once, so that
+  ! a block of the work below does not recalculate what the neighboring blocks need from the same cells.
+  ! Convert layer thicknesses into geometric thickness in height units.
+  call thickness_to_dz(h, tv, dz_3d, G, GV, US, niB=nIV+1, njB=nJV+1, do_offload=.true., &
+                       i_lo=IsB, i_hi=IeB+1, j_lo=JsB, j_hi=JeB+1)
 
-    ! Convert layer thicknesses into geometric thickness in height units.
-    call thickness_to_dz(h, tv, dz_3d, G, GV, US, niB=nIIB, njB=nJJB, do_offload=.true., &
-                         i_lo=IsbB, i_hi=IebB_read, j_lo=JsbB, j_hi=JebB_read)
+  if (CS%vertex_shear_OBC_bug) then
+    do concurrent( k=1:nz, JJ=1:nJV+1, II=1:nIV ) DO_LOCALITY(local(I, j))
+      I = IsB + II - 1 ; j = JsB + JJ - 1
+      h_at_u(II,JJ,k) = G%mask2dCu(I,j) * (h(i,j,k) + h(i+1,j,k)) * 0.5
+    enddo
+    do concurrent( k=1:nz, JJ=1:nJV, II=1:nIV+1 ) DO_LOCALITY(local(i, J))
+      i = IsB + II - 1 ; J = JsB + JJ - 1
+      h_at_v(II,JJ,k) = G%mask2dCv(i,J) * (h(i,j,k) + h(i,j+1,k)) * 0.5
+    enddo
+  else
+    ! Because G%mask2dCu(I,j) is zero if either G%mask2dT(i,j) or G%mask2dT(i+1,j) except at OBC
+    ! faces, the following form give equivalent answers to those above unless OBCs are in use,
+    ! although the former is clearly less complicated and costly.
+    do concurrent( k=1:nz, JJ=1:nJV+1, II=1:nIV ) DO_LOCALITY(local(I, j))
+      I = IsB + II - 1 ; j = JsB + JJ - 1
+      h_at_u(II,JJ,k) = G%mask2dCu(I,j) * (G%mask2dT(i,j) * h(i,j,k) + G%mask2dT(i+1,j) * h(i+1,j,k)) / &
+                                      (G%mask2dT(i,j) + G%mask2dT(i+1,j) + 1.0e-36)
+    enddo
+    do concurrent( k=1:nz, JJ=1:nJV, II=1:nIV+1 ) DO_LOCALITY(local(i, J))
+      i = IsB + II - 1 ; J = JsB + JJ - 1
+      h_at_v(II,JJ,k) = G%mask2dCv(i,J) * (G%mask2dT(i,j) * h(i,j,k) + G%mask2dT(i,j+1) * h(i,j+1,k)) / &
+                                      (G%mask2dT(i,j) + G%mask2dT(i,j+1) + 1.0e-36)
+    enddo
+  endif
 
-    if (CS%vertex_shear_OBC_bug) then
-      do concurrent( k=1:nz, JJ=1:JebB_read-JsbB+1, II=1:IIe ) DO_LOCALITY(local(I, j))
-        I = IsbB + II - 1 ; j = JsbB + JJ - 1
-        h_at_u(II,JJ,k) = G%mask2dCu(I,j) * (h(i,j,k) + h(i+1,j,k)) * 0.5
-      enddo
-      do concurrent( k=1:nz, JJ=1:JJe, II=1:IebB_read-IsbB+1 ) DO_LOCALITY(local(i, J))
-        i = IsbB + II - 1 ; J = JsbB + JJ - 1
-        h_at_v(II,JJ,k) = G%mask2dCv(i,J) * (h(i,j,k) + h(i,j+1,k)) * 0.5
-      enddo
-    else
-      ! Because G%mask2dCu(I,j) is zero if either G%mask2dT(i,j) or G%mask2dT(i+1,j) except at OBC
-      ! faces, the following form give equivalent answers to those above unless OBCs are in use,
-      ! although the former is clearly less complicated and costly.
-      do concurrent( k=1:nz, JJ=1:JebB_read-JsbB+1, II=1:IIe ) DO_LOCALITY(local(I, j))
-        I = IsbB + II - 1 ; j = JsbB + JJ - 1
-        h_at_u(II,JJ,k) = G%mask2dCu(I,j) * (G%mask2dT(i,j) * h(i,j,k) + G%mask2dT(i+1,j) * h(i+1,j,k)) / &
-                                        (G%mask2dT(i,j) + G%mask2dT(i+1,j) + 1.0e-36)
-      enddo
-      do concurrent( k=1:nz, JJ=1:JJe, II=1:IebB_read-IsbB+1 ) DO_LOCALITY(local(i, J))
-        i = IsbB + II - 1 ; J = JsbB + JJ - 1
-        h_at_v(II,JJ,k) = G%mask2dCv(i,J) * (G%mask2dT(i,j) * h(i,j,k) + G%mask2dT(i,j+1) * h(i,j+1,k)) / &
-                                        (G%mask2dT(i,j) + G%mask2dT(i,j+1) + 1.0e-36)
-      enddo
+
+  ! Interpolate the various quantities to the corners, using masks.
+  do concurrent( k=1:nz, JJ=1:nJV, II=1:nIV ) DO_LOCALITY(local(I_hwt, I, J))
+    I = IsB + II - 1 ; J = JsB + JJ - 1
+    u_vrt(II,JJ,k) = ( (u_in(I,j,k) * h_at_u(II,JJ,k)) + (u_in(I,j+1,k) * h_at_u(II,JJ+1,k)) ) / &
+                ( (h_at_u(II,JJ,k) + h_at_u(II,JJ+1,k)) + H_tiny )
+    v_vrt(II,JJ,k) = ( (v_in(i,J,k) * h_at_v(II,JJ,k)) + (v_in(i+1,J,k) * h_at_v(II+1,JJ,k)) ) / &
+                ( (h_at_v(II,JJ,k) + h_at_v(II+1,JJ,k)) + H_tiny )
+    I_hwt = 1.0 / (((G%mask2dT(i,j) * h(i,j,k) + G%mask2dT(i+1,j+1) * h(i+1,j+1,k)) + &
+                    (G%mask2dT(i+1,j) * h(i+1,j,k) + G%mask2dT(i,j+1) * h(i,j+1,k))) + &
+                   GV%H_subroundoff)
+    if (use_temperature) then
+      T_vrt(II,JJ,k) = ( (G%mask2dT(i,j) * (h(i,j,k) * T_in(i,j,k)) + &
+                     G%mask2dT(i+1,j+1) * (h(i+1,j+1,k) * T_in(i+1,j+1,k))) + &
+                    (G%mask2dT(i+1,j) * (h(i+1,j,k) * T_in(i+1,j,k)) + &
+                     G%mask2dT(i,j+1) * (h(i,j+1,k) * T_in(i,j+1,k))) ) * I_hwt
+      S_vrt(II,JJ,k) = ( (G%mask2dT(i,j) * (h(i,j,k) * S_in(i,j,k)) + &
+                     G%mask2dT(i+1,j+1) * (h(i+1,j+1,k) * S_in(i+1,j+1,k))) + &
+                    (G%mask2dT(i+1,j) * (h(i+1,j,k) * S_in(i+1,j,k)) + &
+                     G%mask2dT(i,j+1) * (h(i,j+1,k) * S_in(i,j+1,k))) ) * I_hwt
     endif
-
-
-    ! Interpolate the various quantities to the corners, using masks.
-    do concurrent( k=1:nz, JJ=1:JJe, II=1:IIe ) DO_LOCALITY(local(I_hwt, I, J))
-      I = IsbB + II - 1 ; J = JsbB + JJ - 1
-      u_vrt(II,JJ,k) = ( (u_in(I,j,k) * h_at_u(II,JJ,k)) + (u_in(I,j+1,k) * h_at_u(II,JJ+1,k)) ) / &
-                  ( (h_at_u(II,JJ,k) + h_at_u(II,JJ+1,k)) + H_tiny )
-      v_vrt(II,JJ,k) = ( (v_in(i,J,k) * h_at_v(II,JJ,k)) + (v_in(i+1,J,k) * h_at_v(II+1,JJ,k)) ) / &
-                  ( (h_at_v(II,JJ,k) + h_at_v(II+1,JJ,k)) + H_tiny )
-      I_hwt = 1.0 / (((G%mask2dT(i,j) * h(i,j,k) + G%mask2dT(i+1,j+1) * h(i+1,j+1,k)) + &
-                      (G%mask2dT(i+1,j) * h(i+1,j,k) + G%mask2dT(i,j+1) * h(i,j+1,k))) + &
-                     GV%H_subroundoff)
-      if (use_temperature) then
-        T_vrt(II,JJ,k) = ( (G%mask2dT(i,j) * (h(i,j,k) * T_in(i,j,k)) + &
-                       G%mask2dT(i+1,j+1) * (h(i+1,j+1,k) * T_in(i+1,j+1,k))) + &
-                      (G%mask2dT(i+1,j) * (h(i+1,j,k) * T_in(i+1,j,k)) + &
-                       G%mask2dT(i,j+1) * (h(i,j+1,k) * T_in(i,j+1,k))) ) * I_hwt
-        S_vrt(II,JJ,k) = ( (G%mask2dT(i,j) * (h(i,j,k) * S_in(i,j,k)) + &
-                       G%mask2dT(i+1,j+1) * (h(i+1,j+1,k) * S_in(i+1,j+1,k))) + &
-                      (G%mask2dT(i+1,j) * (h(i+1,j,k) * S_in(i+1,j,k)) + &
-                       G%mask2dT(i,j+1) * (h(i,j+1,k) * S_in(i,j+1,k))) ) * I_hwt
-      endif
-      h_vrt(II,JJ,k) = ((G%mask2dT(i,j) * h(i,j,k) + G%mask2dT(i+1,j+1) * h(i+1,j+1,k)) + &
-                   (G%mask2dT(i+1,j) * h(i+1,j,k) + G%mask2dT(i,j+1) * h(i,j+1,k)) ) / &
-                  ((G%mask2dT(i,j) + G%mask2dT(i+1,j+1)) + &
-                   (G%mask2dT(i+1,j) + G%mask2dT(i,j+1)) + 1.0e-36 )
-      dz_vrt(II,JJ,k) = ((G%mask2dT(i,j) * dz_3d(II,JJ,k) + G%mask2dT(i+1,j+1) * dz_3d(II+1,JJ+1,k)) + &
-                    (G%mask2dT(i+1,j) * dz_3d(II+1,JJ,k) + G%mask2dT(i,j+1) * dz_3d(II,JJ+1,k)) ) / &
-                   ((G%mask2dT(i,j) + G%mask2dT(i+1,j+1)) + &
-                    (G%mask2dT(i+1,j) + G%mask2dT(i,j+1)) + 1.0e-36 )
+    h_vrt(II,JJ,k) = ((G%mask2dT(i,j) * h(i,j,k) + G%mask2dT(i+1,j+1) * h(i+1,j+1,k)) + &
+                 (G%mask2dT(i+1,j) * h(i+1,j,k) + G%mask2dT(i,j+1) * h(i,j+1,k)) ) / &
+                ((G%mask2dT(i,j) + G%mask2dT(i+1,j+1)) + &
+                 (G%mask2dT(i+1,j) + G%mask2dT(i,j+1)) + 1.0e-36 )
+    dz_vrt(II,JJ,k) = ((G%mask2dT(i,j) * dz_3d(II,JJ,k) + G%mask2dT(i+1,j+1) * dz_3d(II+1,JJ+1,k)) + &
+                  (G%mask2dT(i+1,j) * dz_3d(II+1,JJ,k) + G%mask2dT(i,j+1) * dz_3d(II,JJ+1,k)) ) / &
+                 ((G%mask2dT(i,j) + G%mask2dT(i+1,j+1)) + &
+                  (G%mask2dT(i+1,j) + G%mask2dT(i,j+1)) + 1.0e-36 )
 !       h_vrt(II,JJ,k) = 0.25*((h(i,j,k) + h(i+1,j+1,k)) + (h(i+1,j,k) + h(i,j+1,k)))
 !       h_vrt(II,JJ,k) = (((h(i,j,k)**2) + (h(i+1,j+1,k)**2)) + &
 !                    ((h(i+1,j,k)**2) + (h(i,j+1,k)**2))) * I_hwt
-    enddo
+  enddo
 
-    if (.not.use_temperature) then
-      do concurrent( k=1:nz, JJ=1:JJe, II=1:IIe )
-        rho_vrt(II,JJ,k) = GV%Rlay(k)
-      enddo
-    endif
+  if (.not.use_temperature) then
+    do concurrent( k=1:nz, JJ=1:nJV, II=1:nIV )
+      rho_vrt(II,JJ,k) = GV%Rlay(k)
+    enddo
+  endif
+
+  ! The blocks stride by their sizes in vertices.
+  do JsbB=JsB,JeB,nJJB ; do IsbB=IsB,IeB,nIIB
+    IebB = min(IsbB + nIIB - 1, IeB)
+    JebB = min(JsbB + nJJB - 1, JeB)
+    IIe = IebB - IsbB + 1 ; JJe = JebB - JsbB + 1
+    iv0 = IsbB - IsB ; jv0 = JsbB - JsB
 
 !---------------------------------------
 ! Work on each column.
@@ -944,9 +940,9 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     nzc_max = 0
     do concurrent (JJ=1:JJe, II=1:IIe) &
                  DO_LOCALITY(local(nzc, surface_pres, dz_in_lay, b1, d1, bd1, a_a, a_b, c1_kp1)) &
-                 DO_LOCALITY(local(u_n, v_n, T_n, S_n, I, J, k)) &
+                 DO_LOCALITY(local(u_n, v_n, T_n, S_n, I, J, iv, jv, k)) &
                  DO_LOCALITY(reduce(max: nzc_max))
-      I = IsbB + II - 1 ; J = JsbB + JJ - 1
+      I = IsbB + II - 1 ; J = JsbB + JJ - 1 ; iv = iv0 + II ; jv = jv0 + JJ
       do_col(II,JJ) = (((G%mask2dCu(I,j) + G%mask2dCu(I,j+1)) + &
                         (G%mask2dCv(i,J) + G%mask2dCv(i+1,J))) > 0.0)
       f2_2d(II,JJ) = G%Coriolis2Bu(I,J)
@@ -962,25 +958,25 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
             T0xdz(II,JJ,k) = 0.0 ; S0xdz(II,JJ,k) = 0.0
 
             ! Add a new layer if this one has mass.
-  !          if ((h_lay(II,JJ,nzc) > 0.0) .and. (h_vrt(II,JJ,k) > dz_massless)) nzc = nzc+1
+  !          if ((h_lay(II,JJ,nzc) > 0.0) .and. (h_vrt(iv,jv,k) > dz_massless)) nzc = nzc+1
             if ((k>CS%nkml) .and. (h_lay(II,JJ,nzc) > 0.0) .and. &
-                (h_vrt(II,JJ,k) > dz_massless)) nzc = nzc+1
+                (h_vrt(iv,jv,k) > dz_massless)) nzc = nzc+1
 
             ! Only merge clusters of massless layers.
   !         if ((h_lay(II,JJ,nzc) > dz_massless) .or. &
-  !             ((h_lay(II,JJ,nzc) > 0.0) .and. (h_vrt(II,JJ,k) > dz_massless))) nzc = nzc+1
+  !             ((h_lay(II,JJ,nzc) > 0.0) .and. (h_vrt(iv,jv,k) > dz_massless))) nzc = nzc+1
 
             kc(II,JJ,k) = nzc
-            h_lay(II,JJ,nzc) = h_lay(II,JJ,nzc) + h_vrt(II,JJ,k)
-            dz_lay(II,JJ,nzc) = dz_lay(II,JJ,nzc) + dz_vrt(II,JJ,k)
-            u0xdz(II,JJ,nzc) = u0xdz(II,JJ,nzc) + u_vrt(II,JJ,k)*h_vrt(II,JJ,k)
-            v0xdz(II,JJ,nzc) = v0xdz(II,JJ,nzc) + v_vrt(II,JJ,k)*h_vrt(II,JJ,k)
+            h_lay(II,JJ,nzc) = h_lay(II,JJ,nzc) + h_vrt(iv,jv,k)
+            dz_lay(II,JJ,nzc) = dz_lay(II,JJ,nzc) + dz_vrt(iv,jv,k)
+            u0xdz(II,JJ,nzc) = u0xdz(II,JJ,nzc) + u_vrt(iv,jv,k)*h_vrt(iv,jv,k)
+            v0xdz(II,JJ,nzc) = v0xdz(II,JJ,nzc) + v_vrt(iv,jv,k)*h_vrt(iv,jv,k)
             if (use_temperature) then
-              T0xdz(II,JJ,nzc) = T0xdz(II,JJ,nzc) + T_vrt(II,JJ,k)*h_vrt(II,JJ,k)
-              S0xdz(II,JJ,nzc) = S0xdz(II,JJ,nzc) + S_vrt(II,JJ,k)*h_vrt(II,JJ,k)
+              T0xdz(II,JJ,nzc) = T0xdz(II,JJ,nzc) + T_vrt(iv,jv,k)*h_vrt(iv,jv,k)
+              S0xdz(II,JJ,nzc) = S0xdz(II,JJ,nzc) + S_vrt(iv,jv,k)*h_vrt(iv,jv,k)
             else
-              T0xdz(II,JJ,nzc) = T0xdz(II,JJ,nzc) + rho_vrt(II,JJ,k)*h_vrt(II,JJ,k)
-              S0xdz(II,JJ,nzc) = S0xdz(II,JJ,nzc) + rho_vrt(II,JJ,k)*h_vrt(II,JJ,k)
+              T0xdz(II,JJ,nzc) = T0xdz(II,JJ,nzc) + rho_vrt(iv,jv,k)*h_vrt(iv,jv,k)
+              S0xdz(II,JJ,nzc) = S0xdz(II,JJ,nzc) + rho_vrt(iv,jv,k)*h_vrt(iv,jv,k)
             endif
           enddo
           kc(II,JJ,nz+1) = nzc+1
@@ -992,28 +988,28 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
 
           !   Now determine kf, the fractional weight of interface kc when
           ! interpolating between interfaces kc and kc+1.
-          kf(II,JJ,1) = 0.0 ; dz_in_lay = h_vrt(II,JJ,1)
+          kf(II,JJ,1) = 0.0 ; dz_in_lay = h_vrt(iv,jv,1)
           do k=2,nz
             if (kc(II,JJ,k) > kc(II,JJ,k-1)) then
-              kf(II,JJ,k) = 0.0 ; dz_in_lay = h_vrt(II,JJ,k)
+              kf(II,JJ,k) = 0.0 ; dz_in_lay = h_vrt(iv,jv,k)
             else
-              kf(II,JJ,k) = dz_in_lay*Idz(II,JJ,kc(II,JJ,k)) ; dz_in_lay = dz_in_lay + h_vrt(II,JJ,k)
+              kf(II,JJ,k) = dz_in_lay*Idz(II,JJ,kc(II,JJ,k)) ; dz_in_lay = dz_in_lay + h_vrt(iv,jv,k)
             endif
           enddo
           kf(II,JJ,nz+1) = 0.0
         else
           do k=1,nz
-            h_lay(II,JJ,k) = h_vrt(II,JJ,k)
-            dz_lay(II,JJ,k) = dz_vrt(II,JJ,k)
-            u0xdz(II,JJ,k) = u_vrt(II,JJ,k)*h_lay(II,JJ,k) ; v0xdz(II,JJ,k) = v_vrt(II,JJ,k)*h_lay(II,JJ,k)
+            h_lay(II,JJ,k) = h_vrt(iv,jv,k)
+            dz_lay(II,JJ,k) = dz_vrt(iv,jv,k)
+            u0xdz(II,JJ,k) = u_vrt(iv,jv,k)*h_lay(II,JJ,k) ; v0xdz(II,JJ,k) = v_vrt(iv,jv,k)*h_lay(II,JJ,k)
           enddo
           if (use_temperature) then
             do k=1,nz
-              T0xdz(II,JJ,k) = T_vrt(II,JJ,k)*h_lay(II,JJ,k) ; S0xdz(II,JJ,k) = S_vrt(II,JJ,k)*h_lay(II,JJ,k)
+              T0xdz(II,JJ,k) = T_vrt(iv,jv,k)*h_lay(II,JJ,k) ; S0xdz(II,JJ,k) = S_vrt(iv,jv,k)*h_lay(II,JJ,k)
             enddo
           else
             do k=1,nz
-              T0xdz(II,JJ,k) = rho_vrt(II,JJ,k)*h_lay(II,JJ,k) ; S0xdz(II,JJ,k) = rho_vrt(II,JJ,k)*h_lay(II,JJ,k)
+              T0xdz(II,JJ,k) = rho_vrt(iv,jv,k)*h_lay(II,JJ,k) ; S0xdz(II,JJ,k) = rho_vrt(iv,jv,k)*h_lay(II,JJ,k)
             enddo
           endif
           nzc = nz
@@ -1167,7 +1163,7 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
   !---------------------------------------
     call kappa_shear_block(kappa, tke, dt, nzc_2d, f2_2d, do_col, dbuoy_dT, dbuoy_dS, h_lay, dz_lay, &
                            I_dz_int, kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
-                           CS, GV, US, delta_i, delta_j, IIe, JJe, nzc_max)
+                           CS, GV, US, nIIB, nJJB, IIe, JJe, nzc_max)
 
     do concurrent( JJ=1:JJe, II=1:IIe ) DO_LOCALITY(local(nzc, I, J))
       I = IsbB + II - 1 ; J = JsbB + JJ - 1
@@ -1256,7 +1252,6 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
         kv_io(I,J,K) = kappa_vertex(I,J,K) * Prandtl_turb
       enddo
     endif
-
   enddo ; enddo ! end of the i- and j-block loops
 
   ! Set the diffusivities in tracer columns from the values at vertices.
@@ -1269,63 +1264,45 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     ! This conversion factor is required to allow for arbitrary fractional powers of the diffusivities.
     mks_to_HZ_T = 1.0 /  GV%HZ_T_to_MKS
 
-    ! Stride by delta_i/j to account for stencils when calculating h at adjacent vertices.
-    do jsbB=G%jsc,G%jec,delta_j ; do isbB=G%isc,G%iec,delta_i
-      iebB = min(isbB + delta_i - 1, G%iec)
-      jebB = min(jsbB + delta_j - 1, G%jec)
-
-      ! +2 so that we write h_vrt over the entire nIIB x nJJB extent
-      do concurrent( k=1:nz, jj=1:jebB-jsbB+2, ii=1:iebB-isbB+2 ) DO_LOCALITY(local(I, J))
-        I = isbB + ii - 2 ; J = jsbB + jj - 2
-        h_vrt(ii,jj,k) = ((G%mask2dT(i,j) * h(i,j,k) + G%mask2dT(i+1,j+1) * h(i+1,j+1,k)) + &
-                     (G%mask2dT(i+1,j) * h(i+1,j,k) + G%mask2dT(i,j+1) * h(i,j+1,k)) ) / &
-                    ((G%mask2dT(i,j) + G%mask2dT(i+1,j+1)) + &
-                     (G%mask2dT(i+1,j) + G%mask2dT(i,j+1)) + 1.0e-36 )
+    ! The vertex thicknesses were found for the whole domain above, so this needs no blocks.
+    if (CS%VS_GeometricMean) then
+      do concurrent( K=2:nz, J=G%jsc:G%jec, I=G%isc:G%iec ) &
+                   DO_LOCALITY(local(h_SW, h_NE, h_NW, h_SE, I_htot))
+        h_SW = 0.5 * (h_vrt(I-IsB,J-JsB,k) + h_vrt(I-IsB,J-JsB,k-1))
+        h_NE = 0.5 * (h_vrt(I-IsB+1,J-JsB+1,k) + h_vrt(I-IsB+1,J-JsB+1,k-1))
+        h_NW = 0.5 * (h_vrt(I-IsB,J-JsB+1,k) + h_vrt(I-IsB,J-JsB+1,k-1))
+        h_SE = 0.5 * (h_vrt(I-IsB+1,J-JsB,k) + h_vrt(I-IsB+1,J-JsB,k-1))
+        if ((h_SW + h_NE) + (h_NW + h_SE) > 0.0) then
+          !  The geometric mean is zero if any component is zero, hence the need to use a floor
+          !  on the value of kappa_trunc in regions on boundaries of shear zones.
+          I_htot = 1.0 / ((h_SW + h_NE) + (h_NW + h_SE))
+          kappa_io(i,j,K) = G%mask2dT(i,j) * mks_to_HZ_T * &
+                          ( ((GV%HZ_T_to_MKS * max(kappa_vertex(I-1,J-1,K), CS%VS_GeoMean_Kdmin))**(h_SW*I_htot) * &
+                             (GV%HZ_T_to_MKS * max(kappa_vertex(I,J,K), CS%VS_GeoMean_Kdmin))**(h_NE*I_htot)) * &
+                            ((GV%HZ_T_to_MKS * max(kappa_vertex(I-1,J,K), CS%VS_GeoMean_Kdmin))**(h_NW*I_htot) * &
+                             (GV%HZ_T_to_MKS * max(kappa_vertex(I,J-1,K), CS%VS_GeoMean_Kdmin))**(h_SE*I_htot)) )
+        else
+          ! If all points have zero thickness, the thickness-weighted geometric mean is undefined, so use
+          ! the non-thickness weighted geometric mean instead.
+          kappa_io(i,j,K) = G%mask2dT(i,j) * sqrt(sqrt( &
+            (max(kappa_vertex(I-1,J-1,K),CS%VS_GeoMean_Kdmin) * max(kappa_vertex(I,J,K),CS%VS_GeoMean_Kdmin)) * &
+            (max(kappa_vertex(I-1,J,K),CS%VS_GeoMean_Kdmin) * max(kappa_vertex(I,J-1,K),CS%VS_GeoMean_Kdmin)) ))
+        endif
       enddo
-
-      if (CS%VS_GeometricMean) then
-        ! +1 so that we only read h_vrt over delta_i/j
-        do concurrent( K=2:nz, jj=1:jebB-jsbB+1, ii=1:iebB-isbB+1 ) &
-                     DO_LOCALITY(local(h_SW, h_NE, h_NW, h_SE, I_htot, I, J))
-          I = isbB + ii - 1 ; J = jsbB + jj - 1
-          h_SW = 0.5 * (h_vrt(ii,jj,k) + h_vrt(ii,jj,k-1))
-          h_NE = 0.5 * (h_vrt(ii+1,jj+1,k) + h_vrt(ii+1,jj+1,k-1))
-          h_NW = 0.5 * (h_vrt(ii,jj+1,k) + h_vrt(ii,jj+1,k-1))
-          h_SE = 0.5 * (h_vrt(ii+1,jj,k) + h_vrt(ii+1,jj,k-1))
-          if ((h_SW + h_NE) + (h_NW + h_SE) > 0.0) then
-            !  The geometric mean is zero if any component is zero, hence the need to use a floor
-            !  on the value of kappa_trunc in regions on boundaries of shear zones.
-            I_htot = 1.0 / ((h_SW + h_NE) + (h_NW + h_SE))
-            kappa_io(i,j,K) = G%mask2dT(i,j) * mks_to_HZ_T * &
-                            ( ((GV%HZ_T_to_MKS * max(kappa_vertex(I-1,J-1,K), CS%VS_GeoMean_Kdmin))**(h_SW*I_htot) * &
-                               (GV%HZ_T_to_MKS * max(kappa_vertex(I,J,K), CS%VS_GeoMean_Kdmin))**(h_NE*I_htot)) * &
-                              ((GV%HZ_T_to_MKS * max(kappa_vertex(I-1,J,K), CS%VS_GeoMean_Kdmin))**(h_NW*I_htot) * &
-                               (GV%HZ_T_to_MKS * max(kappa_vertex(I,J-1,K), CS%VS_GeoMean_Kdmin))**(h_SE*I_htot)) )
-          else
-            ! If all points have zero thickness, the thickness-weighted geometric mean is undefined, so use
-            ! the non-thickness weighted geometric mean instead.
-            kappa_io(i,j,K) = G%mask2dT(i,j) * sqrt(sqrt( &
-              (max(kappa_vertex(I-1,J-1,K),CS%VS_GeoMean_Kdmin) * max(kappa_vertex(I,J,K),CS%VS_GeoMean_Kdmin)) * &
-              (max(kappa_vertex(I-1,J,K),CS%VS_GeoMean_Kdmin) * max(kappa_vertex(I,J-1,K),CS%VS_GeoMean_Kdmin)) ))
-          endif
-        enddo
-      else   ! Use thickness-weighted arithmetic mean diffusivities.
-        ! +1 so that we only read h_vrt over delta_i/j
-        do concurrent( K=2:nz, jj=1:jebB-jsbB+1, ii=1:iebB-isbB+1 ) &
-                     DO_LOCALITY(local(h_SW, h_NE, h_NW, h_SE, I_htot, I, J))
-          I = isbB + ii - 1 ; J = jsbB + jj - 1
-          h_SW = 0.5 * (h_vrt(ii,jj,k) + h_vrt(ii,jj,k-1))
-          h_NE = 0.5 * (h_vrt(ii+1,jj+1,k) + h_vrt(ii+1,jj+1,k-1))
-          h_NW = 0.5 * (h_vrt(ii,jj+1,k) + h_vrt(ii,jj+1,k-1))
-          h_SE = 0.5 * (h_vrt(ii+1,jj,k) + h_vrt(ii+1,jj,k-1))
-          ! The following expression is a thickness weighted arithmetic mean at tracer points:
-          I_htot = 1.0 / (((h_SW + h_NE) + (h_NW + h_SE)) + GV%H_subroundoff)
-          kappa_io(i,j,K) = G%mask2dT(i,j) * &
-            (((kappa_vertex(I-1,J-1,K)*h_SW) + (kappa_vertex(I,J,K)*h_NE)) + &
-             ((kappa_vertex(I-1,J,K)*h_NW) + (kappa_vertex(I,J-1,K)*h_SE))) * I_htot
-        enddo
-      endif
-    enddo ; enddo ! end of the i- and j-block loops
+    else   ! Use thickness-weighted arithmetic mean diffusivities.
+      do concurrent( K=2:nz, J=G%jsc:G%jec, I=G%isc:G%iec ) &
+                   DO_LOCALITY(local(h_SW, h_NE, h_NW, h_SE, I_htot))
+        h_SW = 0.5 * (h_vrt(I-IsB,J-JsB,k) + h_vrt(I-IsB,J-JsB,k-1))
+        h_NE = 0.5 * (h_vrt(I-IsB+1,J-JsB+1,k) + h_vrt(I-IsB+1,J-JsB+1,k-1))
+        h_NW = 0.5 * (h_vrt(I-IsB,J-JsB+1,k) + h_vrt(I-IsB,J-JsB+1,k-1))
+        h_SE = 0.5 * (h_vrt(I-IsB+1,J-JsB,k) + h_vrt(I-IsB+1,J-JsB,k-1))
+        ! The following expression is a thickness weighted arithmetic mean at tracer points:
+        I_htot = 1.0 / (((h_SW + h_NE) + (h_NW + h_SE)) + GV%H_subroundoff)
+        kappa_io(i,j,K) = G%mask2dT(i,j) * &
+          (((kappa_vertex(I-1,J-1,K)*h_SW) + (kappa_vertex(I,J,K)*h_NE)) + &
+           ((kappa_vertex(I-1,J,K)*h_NW) + (kappa_vertex(I,J-1,K)*h_SE))) * I_htot
+      enddo
+    endif
   elseif (CS%VS_GeometricMean) then   ! The geometric mean diffusivities are not thickness weighted.
     do concurrent( K=1:nz+1, j=G%jsc:G%jec, i=G%isc:G%iec )
       if ((K == 1) .or. (K == nz+1)) then
@@ -2781,8 +2758,8 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
   integer, parameter :: default_niblock = 0 !< Default i block size, 0 being the full domain [nondim].
   integer, parameter :: default_njblock = 0 !< Default j block size, 0 being the full domain [nondim].
 #else
-  !   A block that is 17 columns wide (16 columns plus the column of overlap that the vertex scheme
-  ! needs) keeps the per-column working arrays of a block in the cache on the CPU.
+  !   A block that is 17 columns wide keeps the per-column working arrays of a block in the cache on
+  ! the CPU.
   integer, parameter :: default_niblock = 17 !< Default i block size [nondim].
   integer, parameter :: default_njblock = 1 !< Default j block size [nondim].
 #endif
@@ -2833,26 +2810,6 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
                                             "use 0 to select the full computational domain.")
   if (CS%njblock < 0) call MOM_error(FATAL, "KAPPA_SHEAR_NJBLOCK must be nonnegative; "//&
                                             "use 0 to select the full computational domain.")
-  !   The vertex scheme interpolates thicknesses to the u- and v-points and then reads the j+1 and
-  ! i+1 neighbours of those arrays, so consecutive blocks have to overlap by one row and one
-  ! column.  That leaves niblock-1 columns and njblock-1 rows actually written per block, which is
-  ! impossible with a block size of 1.  This is the one case where the requested block size cannot
-  ! be honoured, so say so rather than failing or silently reading past the end of a block.  The
-  ! tracer-point scheme has no such stencil and is left alone.
-  if (CS%KS_at_vertex .and. .not.just_read) then
-    if (CS%niblock == 1) then
-      call MOM_error(WARNING, "KAPPA_SHEAR_NIBLOCK must be >= 2, or 0, when VERTEX_SHEAR is "//&
-                     "true, because consecutive blocks overlap by one column.  Changing the i "//&
-                     "block size from 1 to 2 for this run.")
-      CS%niblock = 2
-    endif
-    if (CS%njblock == 1) then
-      call MOM_error(WARNING, "KAPPA_SHEAR_NJBLOCK must be >= 2, or 0, when VERTEX_SHEAR is "//&
-                     "true, because consecutive blocks overlap by one row.  Changing the j "//&
-                     "block size from 1 to 2 for this run.")
-      CS%njblock = 2
-    endif
-  endif
   call get_param(param_file, mdl, "ENABLE_BUGS_BY_DEFAULT", enable_bugs, &
                  default=.true., do_not_log=.true.)  ! This is logged from MOM.F90.
   call get_param(param_file, mdl, "VERTEX_SHEAR_VISCOSITY_BUG", CS%VS_viscosity_bug, &
