@@ -1514,7 +1514,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 end subroutine kappa_shear_block
 
 !> Unified CPU+GPU sub-block solver for shear-driven diffusivity and TKE.
-subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS, hlay, dz_lay, I_dz_int, &
+subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, dbuoy_dS, hlay, dz_lay, I_dz_int, &
                                 kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
                                 CS, GV, US, nib, njb, ni_s, nj_s, nzc_max)
   type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
@@ -1528,7 +1528,7 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
   real, dimension(nib,njb,SZK_(GV)+1), intent(inout) :: kappa    !< Diffusivity [H Z T-1]
   real, dimension(nib,njb,SZK_(GV)+1), intent(inout) :: tke      !< TKE [Z2 T-2]
   real,                                intent(in)    :: dt       !< Time increment [T]
-  integer, dimension(nib,njb),         intent(in)    :: nzc      !< Active layers per column
+  integer, dimension(nib,njb),         intent(in)    :: nzc_2d      !< Active layers per column
   real, dimension(nib,njb),            intent(in)    :: f2       !< Coriolis parameter squared [T-2]
   logical, dimension(nib,njb),         intent(in)    :: do_col   !< Active column mask
   real, dimension(nib,njb,SZK_(GV)+1), intent(in)    :: dbuoy_dT !< Buoyancy derivative wrt T
@@ -1547,50 +1547,138 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
   real, dimension(nib,njb,SZK_(GV)+1), intent(inout) :: N2_mean  !< Time-averaged N2 [T-2]
   real, dimension(nib,njb,SZK_(GV)+1), intent(inout) :: S2_mean  !< Time-averaged S2 [T-2]
 
-  ! Local block-sized device arrays for the GPU solver (zero per-thread stack arrays).
+  ! Local variables
   real, dimension(nib,njb,SZK_(GV)) :: &
-    Idz, &              ! The inverse of the distance between TKE points [Z-1 ~> m-1]
-    u_test, v_test, &   ! Temporary velocities in tridiagonal projection [L T-1 ~> m s-1]
-    T_test, &           ! Temporary temperature in tridiagonal projection [C ~> degC]
-    S_test              ! Temporary salinity in tridiagonal projection [S ~> ppt]
+    Idz, &      ! The inverse of the distance between TKE points [Z-1 ~> m-1].
+    u_test, v_test, & ! Temporary velocities [L T-1 ~> m s-1].
+    T_test, S_test ! Temporary temperatures [C ~> degC] and salinities [S ~> ppt].
+
   real, dimension(nib,njb,SZK_(GV)+1) :: &
-    N2, S2, &           ! The squared buoyancy frequency and shear at interfaces [T-2 ~> s-2]
-    h_Int, &            ! The extent of the space surrounding an interface [H ~> m or kg m-2]
-    dz_Int, &           ! The vertical distance with the space surrounding an interface [Z ~> m]
-    dz_h_Int, &         ! The ratio of the vertical distances to the thickness around an interface
-                        ! [Z H-1 ~> nondim or m3 kg-1]
-    kappa_mid, &        ! Midpoint diffusivity estimate [H Z T-1 ~> m2 s-1 or Pa s]
-    kappa_pred, &       ! Estimate of kappa from the TKE-kappa solver [H Z T-1 ~> m2 s-1 or Pa s]
-    tke_pred, &         ! Estimate of TKE from the TKE-kappa solver [Z2 T-2 ~> m2 s-2]
-    I_L2_bdry, &        ! The inverse of the squared distances to the boundaries [H-1 Z-1 ~> m-2 or m kg-1]
-    K_Q, K_Q_tmp, &     ! Diffusivity divided by TKE [H T Z-1 ~> s or kg s m-3]
-    local_src_avg, &    ! The time-integral of the local source [nondim]
-    tol_min, tol_max, & ! Tolerated range of ksrc for the corrector step [T-1 ~> s-1]
-    tol_chg, &          ! Tolerated kappa change integrated over a timestep [nondim]
-    dist_from_top, &    ! Distance from the top surface [Z ~> m]
-    h_from_top, &       ! Total thickness above an interface [H ~> m or kg m-2]
-    local_src, &        ! Sum of all sources of kappa [T-1 ~> s-1]
-    dK, &               ! Change in kappa [H Z T-1 ~> m2 s-1 or Pa s]
-    dQ, &               ! Change in TKE [Z2 T-2 ~> m2 s-2]
-    cQ, cK, c1, &       ! Upward influences in the tridiagonal and hexadiagonal solvers [nondim]
-    I_Ld2, &            ! 1/Ld^2 for kappa decay length scale [H-1 Z-1 ~> m-2 or m kg-1]
-    TKE_decay, &        ! Local TKE decay rate [T-1 ~> s-1]
-    k_src, &            ! Source term in the kappa equation [T-1 ~> s-1]
-    dQmdK, &            ! Newton derivative dQ(k-1)/dK(k) [Z T H-1 ~> s or m3 s kg-1]
-    dKdQ, &             ! Newton derivative dK(k)/dQ(k) [H Z-1 T-1 ~> s-1 or kg m-3 s-1]
-    e1                  ! Deep fractional TKE change factor [nondim]
+    N2, &       ! The squared buoyancy frequency at an interface [T-2 ~> s-2].
+    h_Int, &    ! The extent of a finite-volume space surrounding an interface,
+                ! as used in calculating kappa and TKE [H ~> m or kg m-2]
+    dz_Int, &   ! The vertical distance with the space surrounding an interface,
+                ! as used in calculating kappa and TKE [Z ~> m]
+    dz_h_Int, & ! The ratio of the vertical distances to the thickness around an
+                ! interface [Z H-1 ~> nondim or m3 kg-1].  In non-Boussinesq mode
+                ! this is the specific volume, otherwise it is a scaling factor.
+    S2, &       ! The squared shear at an interface [T-2 ~> s-2].
+    c1, &       ! c1 is used in the tridiagonal (and similar) solvers [nondim].
+    k_src, &    ! The shear-dependent source term in the kappa equation [T-1 ~> s-1]
+    kappa_mid, & ! The average of the initial and predictor estimates of kappa [H Z T-1 ~> m2 s-1 or Pa s]
+    tke_pred, & ! The value of TKE from a predictor step [Z2 T-2 ~> m2 s-2].
+    kappa_pred, & ! The value of kappa from a predictor step [H Z T-1 ~> m2 s-1 or Pa s]
+    I_L2_bdry, &   ! The inverse of the square of twice the harmonic mean
+                   ! distance to the top and bottom boundaries [H-1 Z-1 ~> m-2 or m kg-1].
+    K_Q, &         ! Diffusivity divided by TKE [H T Z-1 ~> s or kg s m-3]
+    K_Q_tmp, &     ! A temporary copy of diffusivity divided by TKE [H T Z-1 ~> s or kg s m-3]
+    local_src_avg, & ! The time-integral of the local source [nondim]
+    tol_min, & ! Minimum tolerated ksrc for the corrector step [T-1 ~> s-1].
+    tol_max, & ! Maximum tolerated ksrc for the corrector step [T-1 ~> s-1].
+    tol_chg, & ! The tolerated kappa change integrated over a timestep [nondim].
+    dist_from_top, &  ! The distance from the top surface [Z ~> m].
+    h_from_top, & ! The total thickness above an interface [H ~> m or kg m-2]
+    local_src     ! The sum of all sources of kappa, including k_src and
+                  ! sources from the elliptic term [T-1 ~> s-1]
+
+  real :: dist_from_bot ! The distance from the bottom surface [Z ~> m].
+  real :: h_from_bot    ! The total thickness below and interface [H ~> m or kg m-2]
+  real :: b1            ! The inverse of the pivot in the tridiagonal equations [H-1 ~> m-1 or m2 kg-1].
+  real :: bd1           ! A term in the denominator of b1 [H ~> m or kg m-2].
+  real :: d1            ! 1 - c1 in the tridiagonal equations [nondim]
+  real :: Norm          ! A factor that normalizes two weights to 1 [H-2 ~> m-2 or m4 kg-2].
+  real :: tol_dksrc     ! Tolerance for the change in the kappa source within an iteration
+                        ! relative to the local source [nondim].  This must be greater than 1.
+  real :: tol2          ! The tolerance for the change in the kappa source within an iteration
+                        ! relative to the average local source over previous iterations [nondim].
+  real :: tol_dksrc_low ! The tolerance for the fractional decrease in ksrc
+                        ! within an iteration [nondim].  0 < tol_dksrc_low < 1.
+  real :: Ri_crit       !   The critical shear Richardson number for shear-
+                        ! driven mixing [nondim]. The theoretical value is 0.25.
+  real :: dt_rem        !   The remaining time to advance the solution [T ~> s].
+  real :: dt_now        !   The time step used in the current iteration [T ~> s].
+  real :: dt_wt         !   The fractional weight of the current iteration [nondim].
+  real :: dt_test       !   A time-step that is being tested for whether it
+                        ! gives acceptably small changes in k_src [T ~> s].
+  real :: Idtt          !   Idtt = 1 / dt_test [T-1 ~> s-1].
+  real :: dt_inc        !   An increment to dt_test that is being tested [T ~> s].
+  real :: wt_a          ! The fraction of a layer thickness identified with the interface
+                        ! above a layer [nondim]
+  real :: wt_b          ! The fraction of a layer thickness identified with the interface
+                        ! below a layer [nondim]
+  real :: k0dt          ! The background diffusivity times the timestep [H Z ~> m2 or kg m-1].
+  real :: I_lz_rescale_sqr ! The inverse of a rescaling factor for L2_bdry (Lz) squared [nondim].
+  logical :: valid_dt   ! If true, all levels so far exhibit acceptably small changes in k_src.
+  integer :: dt_refinements ! The number of 2-fold refinements that will be used
+                           ! to estimate the maximum permitted time step.  I.e.,
+                           ! the resolution is 1/2^dt_refinements.
+
+  real :: a_a, a_b      ! Tridiagonal coupling coefficients [H ~> m or kg m-2]
+  real :: b1nz_0        ! Tridiagonal variables [H-1 ~> m-1 or m2 kg-1]
+
+  real, dimension(nib,njb,SZK_(GV)+1) :: &
+    dK, &         ! The change in kappa [H Z T-1 ~> m2 s-1 or Pa s].
+    dQ, &         ! The change in TKE [Z2 T-2 ~> m2 s-2].
+    cQ, cK, &     ! cQ and cK are the upward influences in the tridiagonal and
+                  ! hexadiagonal solvers for the TKE and kappa equations [nondim].
+    I_Ld2, &      ! 1/Ld^2, where Ld is the effective decay length scale for kappa [H-1 Z-1 ~> m-2 or m kg-1]
+    TKE_decay, &  ! The local TKE decay rate [T-1 ~> s-1].
+    dQmdK, &      ! With Newton's method the change in dQ(k-1) due to dK(k) [Z T H-1 ~> s or m3 s kg-1]
+    dKdQ, &       ! With Newton's method the change in dK(k) due to dQ(k) [H Z-1 T-1 ~> s-1 or kg m-3 s-1]
+    e1            ! The fractional change in a layer TKE due to a change in the
+                  ! TKE of the layer above when all the kappas below are 0 [nondim].
+                  ! e1 is nondimensional, and 0 < e1 < 1.
+  real :: tke_src       ! The net source of TKE due to mixing against the shear and stratification
+                        ! [Z2 T-3 ~> m2 s-3] or [H Z T-3 ~> m2 s-3 or kg m-1 s-3].
+                        ! (For convenience, a term involving the non-dissipation of q0 is also included here.)
+  real :: bQ            ! The inverse of the pivot in the tridiagonal equations [T H-1 ~> s m-1 or m2 s kg-1]
+  real :: bK            ! The inverse of the pivot in the tridiagonal equations [Z-1 ~> m-1].
+  real :: bQd1          ! A term in the denominator of bQ [H T-1 ~> m s-1 or kg m-2 s-1]
+  real :: bKd1          ! A term in the denominator of bK [Z ~> m].
+  real :: cQcomp, cKcomp ! 1 - cQ or 1 - cK in the tridiagonal equations [nondim].
+  real :: c_s2          !   The coefficient for the decay of TKE due to
+                        ! shear (i.e. proportional to |S|*tke) [nondim].
+  real :: c_n2          !   The coefficient for the decay of TKE due to
+                        ! stratification (i.e. proportional to N*tke) [nondim].
+  real :: q0            !   The background level of TKE [Z2 T-2 ~> m2 s-2].
+  real :: Ilambda2      ! 1.0 / CS%lambda**2 [nondim]
+  real :: TKE_min       !   The minimum value of shear-driven TKE that can be
+                        ! solved for [Z2 T-2 ~> m2 s-2].
+  real :: kappa0        ! The background diapycnal diffusivity [H Z T-1 ~> m2 s-1 or Pa s]
+  real :: kappa_trunc   ! Diffusivities smaller than this are rounded to 0 [H Z T-1 ~> m2 s-1 or Pa s]
+
+  real :: eden1, eden2  ! Variables used in calculating e1 [H Z-2 ~> m-1 or kg m-4]
+  real :: I_eden        ! The inverse of the denominator in e1 [Z2 H-1 ~> m or m4 kg-1]
+  real :: ome           ! Variables used in calculating e1 [nondim]
+  real :: diffusive_src ! The diffusive source in the kappa equation [H T-1 ~> m s-1 or kg m-2 s-1]
+  real :: chg_by_k0     ! The value of k_src that leads to an increase of
+                        ! kappa_0 if only the diffusive term is a sink [T-1 ~> s-1]
+
+  real :: kappa_mean    ! A mean value of kappa [H Z T-1 ~> m2 s-1 or Pa s]
+  real :: Newton_test   ! The value of relative error that will cause the next
+                        ! iteration to use Newton's method [nondim].
+  ! Temporary variables used in the Newton's method iterations.
+  real :: decay_term_k  ! The decay term in the diffusivity equation [Z-1 ~> m-1]
+  real :: decay_term_Q  ! The decay term in the TKE equation - proportional to [H Z-1 T-1 ~> s-1 or kg m-3 s-1]
+  real :: I_Q           ! The inverse of TKE [T2 Z-2 ~> s2 m-2]
+  real :: kap_src       ! A source term in the kappa equation [H T-1 ~> m s-1 or kg m-2 s-1]
+  real :: v1            ! A temporary variable proportional to [H Z-1 T-1 ~> s-1 or kg m-3 s-1]
+  real :: v2            ! A temporary variable in [Z T-2 ~> m s-2]
+  real :: tol_err       ! The tolerance for max_err that determines when to
+                        ! stop iterating [nondim].
+  real :: Newton_err    ! The tolerance for max_err that determines when to
+                        ! start using Newton's method [nondim].  Empirically, an initial
+                        ! value of about 0.2 seems to be most efficient.
+  real, parameter :: roundoff = 1.0e-16 ! A negligible fractional change in TKE [nondim].
+                        ! This could be larger but performance gains are small.
+  logical, parameter :: tke_noflux_bottom_BC = .false. ! Bottom BC flag for TKE equations
+  logical, parameter :: tke_noflux_top_BC = .false.    ! Top BC flag for TKE equations
+  logical :: do_Newton, abort_Newton, within_tolerance
+  integer :: ks_kappa, ke_kappa, ke_tke   ! The ranges of k-indices that are or
+  integer :: ks_kappa_prev, ke_kappa_prev ! were being worked on.
+
   real :: K_src_test    ! Trial shear-dependent source term [T-1 ~> s-1]
-  real :: Idtt          ! Inverse of the trial time-step [T-1 ~> s-1]
-  real :: dt_rem_col    ! Remaining time to advance the column [T ~> s]
-  real :: dt_t          ! Trial time step during halving and refinement [T ~> s]
-  real :: dt_i          ! Trial time-step increment during refinement [T ~> s]
   real :: dt_half       ! Midpoint time step projected for testing [T ~> s]
-  real :: dt_n          ! Selected time step in the current iteration [T ~> s]
-  real :: dt_w          ! Fractional time-step weight of the current iteration [nondim]
-  real :: a_a, a_b_c    ! Tridiagonal coupling coefficients [H ~> m or kg m-2]
-  real :: b1, b1nz_0    ! Tridiagonal pivot reciprocals [H-1 ~> m-1 or m2 kg-1]
-  real :: bd1           ! Term in denominator of b1 [H ~> m or kg m-2]
-  real :: d1_c          ! Tridiagonal variable, 1 - c1 [nondim]
   real :: kap_k, kap_in ! Interface diffusivity scalars [H Z T-1 ~> m2 s-1 or Pa s]
   real :: u_n, v_n      ! Velocities in adjacent layer [L T-1 ~> m s-1]
   real :: T_n, S_n      ! Temperature [C] and salinity [S] in adjacent layer
@@ -1598,45 +1686,8 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
   real :: T_k, S_k      ! Temperature [C] and salinity [S] in current layer
   real :: u_kb, v_kb    ! Projected velocities in layer kb [L T-1 ~> m s-1]
   real :: T_kb, S_kb    ! Projected temperature [C] and salinity [S] in layer kb
-  real :: dist_bot      ! Distance from the bottom surface [Z ~> m]
-  real :: h_bot         ! Total thickness below an interface [H ~> m or kg m-2]
-  real :: Ri_crit       ! Critical shear Richardson number [nondim]
-  real :: k0dt          ! Background diffusivity times the timestep [H Z ~> m2 or kg m-1]
-  real :: I_lz_rescale_sqr ! Inverse of rescaling factor for L2_bdry squared [nondim]
-  real :: tol_dksrc     ! Tolerance for increase in kappa source [nondim]
-  real :: tol2          ! Tolerance relative to average local source [nondim]
-  real :: tol_dksrc_low ! Tolerance for fractional decrease in ksrc [nondim]
-  real :: diffusive_src ! Diffusive source in kappa equation [H T-1 ~> m s-1 or kg m-2 s-1]
-  real :: chg_by_k0     ! Kappa source leading to increase by kappa_0 [T-1 ~> s-1]
-  real :: Norm          ! Factor normalizing two weights to 1 [H-2 ~> m-2 or m4 kg-2]
-  real :: wt_a, wt_b    ! Layer thickness fractions assigned to adjacent interfaces [nondim]
-  real :: tke_src       ! Net source of TKE [Z2 T-3] or [H Z T-3]
-  real :: bQ            ! Inverse pivot in TKE tridiagonal equations [T H-1]
-  real :: bK            ! Inverse pivot in kappa tridiagonal equations [Z-1]
-  real :: bQd1          ! Term in denominator of bQ [H T-1]
-  real :: bKd1          ! Term in denominator of bK [Z]
-  real :: c_s2, c_n2    ! TKE decay constants [nondim]
-  real :: q0            ! Background TKE [Z2 T-2]
-  real :: Ilambda2      ! 1.0 / CS%lambda**2 [nondim]
-  real :: TKE_min       ! Minimum shear-driven TKE [Z2 T-2]
-  real :: kappa0        ! Background diffusivity [H Z T-1]
-  real :: kappa_trunc   ! Truncation threshold [H Z T-1]
-  real :: eden1, eden2_s ! Terms in e1 recurrence [H Z-2]
-  real :: I_eden        ! Inverse denominator in e1 [Z2 H-1]
-  real :: ome_s         ! 1 - e1 [nondim]
-  real :: kappa_mean    ! Mean value of kappa [H Z T-1]
-  real :: decay_term_k  ! Decay term in kappa equation [Z-1]
-  real :: decay_term_Q  ! Decay term in TKE equation [H Z-1 T-1]
-  real :: I_Q           ! Inverse of TKE [T2 Z-2]
-  real :: kap_src       ! Source term in kappa equation [H T-1]
-  real :: v1            ! Temporary Newton variable [H Z-1 T-1]
-  real :: v2            ! Temporary Newton variable [Z T-2]
-  real :: tol_err       ! Convergence tolerance [nondim]
-  real :: Newton_test   ! Relative error threshold for Newton's method [nondim]
   real :: aQ_k, aQ_km1  ! Coupling between adjacent interfaces in TKE equations [H T-1]
   real :: dQdz_k, dQdz_km1 ! Half partial derivative of TKE with depth [Z T-2]
-  real :: Newton_err    ! Error threshold to start Newton's method [nondim]
-  real :: cQcomp, cKcomp ! 1 - cQ and 1 - cK [nondim]
   real :: vel_uf        ! Velocity underflow threshold [L T-1 ~> m s-1]
   real :: shearmix_2    ! 2.0 * CS%Shearmix_rate [nondim]
   real :: fri_curv      ! Local copy of CS%FRi_curvature [nondim]
@@ -1649,29 +1700,24 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
   real :: Idz_km1, Idz_k, Nf_k, I_Ld2_k ! Cached vertical metric & buoyancy scalars
   real :: kap_km1, kap_kp1, tke_km1, tke_k, tke_kp1 ! Cached kappa/TKE neighbors
   real :: dkdq_km1, dkdq_k, cK_kp1, dK_k, dQ_k, dK_kp1, dQ_kp1 ! Cached Newton scalars
-  real, parameter :: roundoff = 1.0e-16 ! Negligible fractional change in TKE [nondim]
-  logical, parameter :: tke_noflux_bottom_BC = .false. ! Bottom BC flag for TKE equations
-  logical, parameter :: tke_noflux_top_BC = .false.    ! Top BC flag for TKE equations
 
   logical :: do_N2_init, do_S2_init ! True if N2_init / S2_init diagnostics are active
   logical :: do_N2_mean, do_S2_mean ! True if N2_mean / S2_mean diagnostics are active
   logical :: dKdQ_bug, restr_tol, is_Bouss ! Hoisted CS/GV control flags
   integer :: max_KS_it, max_RiNo_it, ke_grid ! Hoisted iteration and grid limits
-  integer :: dt_refinements ! Number of 2-fold refinements for dt
   integer :: max_halvings   ! Maximum time-step halvings in current iteration
   integer :: halve_step, ref_step ! Step counters for time-step halving and refinement
   integer :: nz_max         ! Largest number of active layers across the block
   integer :: ks_k, ke_k, kt, kb ! Per-column interface and layer bounds
   integer :: ks_s, ke_s     ! Per-column interfaces with nonzero shear source
-  integer :: ks_kappa, ke_kappa, ks_kappa_prev, ke_kappa_prev ! TKE-kappa solver bounds
-  integer :: ke_tke, k_exit ! TKE solver bottom bound and exit index
+  integer :: k_exit         ! TKE solver exit index
   integer :: k_e1_done, k_e1_need ! Lowest interface with valid e1 and required index
   integer :: k_td_lo, k_td_hi ! Dirty interface bounds for TKE_decay
   integer :: k_ks_lo, k_ks_hi ! Dirty interface bounds for K_src
   integer :: stage, itt_rino ! Sub-step stage and TKE-kappa iteration index
-  logical :: col_active, searching_col, is_valid, KQ_stale, need_KQ_out, single_col, need_ILd2
-  logical :: do_Newton, abort_Newton, within_tolerance, iterating, going
-  integer :: jj, II, k, K2, k_lo, k_hi, nz, itt, itt_dt
+  logical :: col_active, searching_col, KQ_stale, need_KQ_out, single_col, need_ILd2
+  logical :: iterating, going
+  integer :: jj, II, k, K2, k_lo, k_hi, nzc, itt, itt_dt
 
   !$omp target enter data map(alloc: Idz, u_test, v_test, T_test, S_test, N2, S2, h_Int, dz_Int, &
   !$omp &                            dz_h_Int, kappa_mid, kappa_pred, tke_pred, I_L2_bdry, &
@@ -1722,26 +1768,27 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
   ! backed by block-sized device arrays, keeping inner vertical sweeps aligned to uniform
   ! starting indices so adjacent GPU threads coalesce accesses without host reductions or barriers.
   do concurrent (jj=1:nj_s, II=1:ni_s, do_col(II,jj)) &
-               DO_LOCALITY(local(K, K2, k_lo, k_hi, kb, kt, nz, itt, stage, itt_dt)) &
+               DO_LOCALITY(local(K, K2, k_lo, k_hi, kb, kt, nzc, itt, stage, itt_dt)) &
                DO_LOCALITY(local(halve_step, ref_step, max_halvings)) &
                DO_LOCALITY(local(ks_k, ke_k, ks_s, ke_s, itt_rino, ks_kappa, ke_kappa)) &
                DO_LOCALITY(local(ks_kappa_prev, ke_kappa_prev, ke_tke, k_exit)) &
                DO_LOCALITY(local(k_e1_done, k_e1_need, k_td_lo, k_td_hi, k_ks_lo, k_ks_hi)) &
-               DO_LOCALITY(local(col_active, searching_col, is_valid, do_Newton, abort_Newton)) &
+               DO_LOCALITY(local(col_active, searching_col, valid_dt, do_Newton, abort_Newton)) &
                DO_LOCALITY(local(within_tolerance, iterating, going, KQ_stale, need_KQ_out, need_ILd2)) &
-               DO_LOCALITY(local(dist_bot, h_bot, Norm, wt_a, wt_b, dt_rem_col, dt_t, dt_i, dt_half, dt_n, dt_w)) &
+               DO_LOCALITY(local(dist_from_bot, h_from_bot, Norm, wt_a, wt_b, dt_rem, dt_test, dt_inc)) &
+               DO_LOCALITY(local(dt_half, dt_now, dt_wt)) &
                DO_LOCALITY(local(Idtt, K_src_test, diffusive_src, chg_by_k0, f2_c)) &
-               DO_LOCALITY(local(a_a, a_b_c, b1, b1nz_0, bd1, d1_c, kap_k, kap_in)) &
+               DO_LOCALITY(local(a_a, a_b, b1, b1nz_0, bd1, d1, kap_k, kap_in)) &
                DO_LOCALITY(local(h_k, N2_k, S2_k, dzh_k, td_k, Idz_km1, Idz_k, Nf_k, I_Ld2_k)) &
                DO_LOCALITY(local(kap_km1, kap_kp1, tke_km1, tke_k, tke_kp1)) &
                DO_LOCALITY(local(dkdq_km1, dkdq_k, cK_kp1, dK_k, dQ_k, dK_kp1, dQ_kp1)) &
                DO_LOCALITY(local(u_n, v_n, T_n, S_n, u_k, v_k, T_k, S_k, u_kb, v_kb, T_kb, S_kb)) &
-               DO_LOCALITY(local(eden1, eden2_s, I_eden, ome_s, tke_src, bQd1, bQ, I_Q, kap_src)) &
+               DO_LOCALITY(local(eden1, eden2, I_eden, ome, tke_src, bQd1, bQ, I_Q, kap_src)) &
                DO_LOCALITY(local(decay_term_k, bK, bKd1, v1, v2, decay_term_Q, Newton_test, kappa_mean)) &
                DO_LOCALITY(local(Newton_err, cQcomp, cKcomp, aQ_k, aQ_km1, dQdz_k, dQdz_km1))
-    nz = nzc(II,jj)
+    nzc = nzc_2d(II,jj)
     f2_c = f2(II,jj)
-    dt_rem_col = dt
+    dt_rem = dt
 
     Idz(II,jj,1) = 1.0 / dz_lay(II,jj,1)
     dist_from_top(II,jj,1) = 0.0 ; h_from_top(II,jj,1) = 0.0
@@ -1749,11 +1796,11 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
     dz_Int(II,jj,1) = 0.0 ; dz_Int(II,jj,2) = dz_lay(II,jj,1)
     if (abs(u(II,jj,1)) < vel_uf) u(II,jj,1) = 0.0
     if (abs(v(II,jj,1)) < vel_uf) v(II,jj,1) = 0.0
-    do K=2,nz
+    do K=2,nzc
       Idz(II,jj,K) = 1.0 / dz_lay(II,jj,K)
       dist_from_top(II,jj,K) = dist_from_top(II,jj,K-1) + dz_lay(II,jj,K-1)
       h_from_top(II,jj,K) = h_from_top(II,jj,K-1) + hlay(II,jj,K-1)
-      if (K <= nz-1) then
+      if (K <= nzc-1) then
         Norm = 1.0 / (hlay(II,jj,K)*(hlay(II,jj,K-1)+hlay(II,jj,K+1)) + 2.0*hlay(II,jj,K-1)*hlay(II,jj,K+1))
         wt_a = ((hlay(II,jj,K)+hlay(II,jj,K+1)) * hlay(II,jj,K-1)) * Norm
         wt_b = ((hlay(II,jj,K-1)+hlay(II,jj,K)) * hlay(II,jj,K+1)) * Norm
@@ -1769,25 +1816,25 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
       N2(II,jj,K) = max(0.0, I_dz_int(II,jj,K) * &
         (dbuoy_dT(II,jj,K) * (T(II,jj,k-1)-T(II,jj,k)) + dbuoy_dS(II,jj,K) * (Sal(II,jj,k-1)-Sal(II,jj,k))))
     enddo
-    h_Int(II,jj,nz) = h_Int(II,jj,nz) + hlay(II,jj,nz) ; h_Int(II,jj,nz+1) = 0.0
-    dz_Int(II,jj,nz) = dz_Int(II,jj,nz) + dz_lay(II,jj,nz) ; dz_Int(II,jj,nz+1) = 0.0
-    S2(II,jj,1) = 0.0 ; S2(II,jj,nz+1) = 0.0
-    N2(II,jj,1) = 0.0 ; N2(II,jj,nz+1) = 0.0
-    TKE_decay(II,jj,1) = 0.0 ; TKE_decay(II,jj,nz+1) = 0.0
+    h_Int(II,jj,nzc) = h_Int(II,jj,nzc) + hlay(II,jj,nzc) ; h_Int(II,jj,nzc+1) = 0.0
+    dz_Int(II,jj,nzc) = dz_Int(II,jj,nzc) + dz_lay(II,jj,nzc) ; dz_Int(II,jj,nzc+1) = 0.0
+    S2(II,jj,1) = 0.0 ; S2(II,jj,nzc+1) = 0.0
+    N2(II,jj,1) = 0.0 ; N2(II,jj,nzc+1) = 0.0
+    TKE_decay(II,jj,1) = 0.0 ; TKE_decay(II,jj,nzc+1) = 0.0
 
-    dist_bot = 0.0 ; h_bot = 0.0
+    dist_from_bot = 0.0 ; h_from_bot = 0.0
     do K=nz_max,2,-1
-      if (K > nz) cycle
-      dist_bot = dist_bot + dz_lay(II,jj,K)
-      h_bot = h_bot + hlay(II,jj,K)
-      I_L2_bdry(II,jj,K) = ((dist_from_top(II,jj,K) + dist_bot) * &
-                            (h_from_top(II,jj,K) + h_bot)) / &
-                           ((dist_from_top(II,jj,K) * dist_bot) * &
-                            (h_from_top(II,jj,K) * h_bot))
+      if (K > nzc) cycle
+      dist_from_bot = dist_from_bot + dz_lay(II,jj,K)
+      h_from_bot = h_from_bot + hlay(II,jj,K)
+      I_L2_bdry(II,jj,K) = ((dist_from_top(II,jj,K) + dist_from_bot) * &
+                            (h_from_top(II,jj,K) + h_from_bot)) / &
+                           ((dist_from_top(II,jj,K) * dist_from_bot) * &
+                            (h_from_top(II,jj,K) * h_from_bot))
       I_L2_bdry(II,jj,K) = I_lz_rescale_sqr*I_L2_bdry(II,jj,K)
     enddo
 
-    do K=1,nz+1
+    do K=1,nzc+1
       if (is_Bouss) then
         dz_h_Int(II,jj,K) = H_to_Z
       elseif (K == 1) then
@@ -1810,12 +1857,16 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
     enddo
 
     col_active = .true.
-    k_td_lo = 2 ; k_td_hi = nz
-    k_ks_lo = 2 ; k_ks_hi = nz
-    k_e1_done = nz + 2
+    k_td_lo = 2 ; k_td_hi = nzc
+    k_ks_lo = 2 ; k_ks_hi = nzc
+    k_e1_done = nzc + 2
 
     do itt=1,max_KS_it
       if (.not.col_active) exit
+
+      ! ----------------------------------------------------
+      ! Calculate new values of u, v, rho, N^2 and S.
+      ! ----------------------------------------------------
 
       do stage=1,3
         ! Recompute shear source only where N2/S2 changed since the previous stage.
@@ -1831,10 +1882,10 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
               k_src(II,jj,K) = 0.0
             endif
           enddo
-          k_ks_lo = nz+1 ; k_ks_hi = 0
+          k_ks_lo = nzc+1 ; k_ks_hi = 0
         endif
-        ks_s = nz+1 ; ke_s = 0
-        do K=2,nz
+        ks_s = nzc+1 ; ke_s = 0
+        do K=2,nzc
           if (k_src(II,jj,K) > 0.0) then
             ke_s = K
             if (ks_s > K) ks_s = K
@@ -1842,22 +1893,22 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
         enddo
 
         if (ks_s > ke_s) then
-          do K=1,nz+1
+          do K=1,nzc+1
             kappa_pred(II,jj,K) = 0.0 ; tke_pred(II,jj,K) = TKE_min
             if (stage /= 2) K_Q(II,jj,K) = 0.0
           enddo
         else
           if (k_td_lo <= k_td_hi) then
-            if (k_td_hi >= k_e1_done) k_e1_done = nz + 2
+            if (k_td_hi >= k_e1_done) k_e1_done = nzc + 2
             k_lo = merge(k_td_lo, 2, single_col)
             do K=k_lo,k_td_hi
               if (K < k_td_lo) cycle
               TKE_decay(II,jj,K) = sqrt(c_n2*N2(II,jj,K) + c_s2*S2(II,jj,K))
             enddo
-            k_td_lo = nz+1 ; k_td_hi = 0
+            k_td_lo = nzc+1 ; k_td_hi = 0
           endif
           if ((itt == 1) .and. (stage == 1)) then
-            do K=1,nz+1
+            do K=1,nzc+1
               kap_in = kappa(II,jj,K)
               kappa_pred(II,jj,K) = kap_in
               dK(II,jj,K) = -kap_in
@@ -1881,12 +1932,12 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                 tke_pred(II,jj,K) = TKE_min
               endif
             enddo
-            do K=ke_k+1,nz+1
+            do K=ke_k+1,nzc+1
               if (stage == 2) K_Q_tmp(II,jj,K) = 0.0
               kappa_pred(II,jj,K) = 0.0 ; dK(II,jj,K) = 0.0 ; tke_pred(II,jj,K) = TKE_min
             enddo
           else
-            do K=1,nz+1
+            do K=1,nzc+1
               kap_in = kappa(II,jj,K)
               kappa_pred(II,jj,K) = kap_in
               dK(II,jj,K) = -kap_in
@@ -1898,21 +1949,25 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
             enddo
           endif
 
-          kappa_pred(II,jj,1) = 0.0 ; kappa_pred(II,jj,nz+1) = 0.0
+          ! Apply boundary conditions to kappa.
+          kappa_pred(II,jj,1) = 0.0 ; kappa_pred(II,jj,nzc+1) = 0.0
 
           iterating = .true.
           do_Newton = .false. ; abort_Newton = .false.
           Newton_err = 0.2
-          ks_kappa = 2 ; ke_kappa = nz ; ks_kappa_prev = 2 ; ke_kappa_prev = nz
+          ks_kappa = 2 ; ke_kappa = nzc ; ks_kappa_prev = 2 ; ke_kappa_prev = nzc
           ke_tke = 0 ; k_exit = 0 ; KQ_stale = .false.
+          ! Iterate here to convergence to within some tolerance of order tol_err.
           do itt_rino=1,max_RiNo_it
             if (.not.iterating) exit
             if (.not.do_Newton) ke_tke = max(ke_kappa,ke_kappa_prev)+1
 
+            !   Once the solutions are close enough, use a Newton's method solver of the
+            !  whole system to accelerate convergence.
             going = (iterating .and. do_Newton)
             if (going) then
               ks_kappa_prev = ks_kappa ; ke_kappa_prev = ke_kappa
-              ke_kappa = nz ; ks_kappa = 2
+              ke_kappa = nzc ; ks_kappa = 2
               dK(II,jj,1) = 0.0 ; cK(II,jj,2) = 0.0 ; cKcomp = 1.0 ; dKdQ(II,jj,1) = 0.0
               kap_km1 = kappa_pred(II,jj,1) ; kap_k = kappa_pred(II,jj,2)
               tke_km1 = tke_pred(II,jj,1) ; tke_k = tke_pred(II,jj,2)
@@ -1932,7 +1987,7 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                 dQ(II,jj,1) = 0.0 ; cQ(II,jj,2) = 0.0 ; cQcomp = 1.0 ; dQmdK(II,jj,2) = 0.0
               endif
               dkdq_km1 = 0.0 ; dK_kp1 = 0.0 ; dQ_kp1 = dQ(II,jj,1)
-              do K=2,nz
+              do K=2,nzc
                 kap_kp1 = kappa_pred(II,jj,K+1)
                 tke_kp1 = tke_pred(II,jj,K+1)
                 Idz_k = Idz(II,jj,k)
@@ -1947,6 +2002,8 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                 kap_src = h_k * (K_src(II,jj,K) - I_Ld2_k*kap_k) + &
                           Idz_km1*(kap_km1-kap_k) - Idz_k*(kap_k-kap_kp1)
 
+                ! Ensure that the pivot is always positive, and that 0 <= cK <= 1.
+                ! Otherwise do not use Newton's method.
                 decay_term_k = -Idz_km1*dQmdK(II,jj,K)*dkdq_km1 + h_k*I_Ld2_k
                 if (decay_term_k < 0.0) then
                   abort_Newton = .true. ; exit
@@ -1964,6 +2021,7 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                 dKdQ(II,jj,K) = dkdq_k
                 dK_k = bK * (kap_src + Idz_km1*dK_kp1 + Idz_km1*dkdq_km1*dQ_kp1)
 
+                ! Truncate away negligibly small values of kappa.
                 if (dK_k <= cKcomp*(kappa_trunc - kap_k)) then
                   dK_k = -cKcomp*kap_k
                 elseif (dK_k < cKcomp*(2.0*kappa_trunc - kap_k)) then
@@ -1971,6 +2029,7 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                 endif
                 dK(II,jj,K) = dK_k
 
+                ! Solve for dQ(K)...
                 aQ_km1 = aQ_k ; dQdz_km1 = dQdz_k
                 aQ_k = (0.5*(kap_k+kap_kp1)+kappa0) * Idz_k
                 dQdz_k = 0.5*(tke_k - tke_kp1)*Idz_k
@@ -1981,6 +2040,8 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                 v2 = (v1*dQmdK(II,jj,K) + dQdz_km1*cK(II,jj,K)) + &
                      ((dQdz_km1 - dQdz_k) + dz_Int(II,jj,K)*(S2_k - N2_k))
 
+                ! Ensure that the pivot is always positive, and that 0 <= cQ <= 1.
+                ! Otherwise do not use Newton's method.
                 decay_term_Q = h_k*td_k - dQdz_km1*dkdq_km1*cQ(II,jj,K) - v2*dkdq_k
                 if (decay_term_Q < 0.0) then
                   abort_Newton = .true. ; exit
@@ -1991,9 +2052,11 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                 cQcomp = (cQcomp*aQ_km1 + decay_term_Q) * bQ
                 dQmdK(II,jj,K+1) = (v2 * cK_kp1 - dQdz_k) * bQ
 
+                ! Ensure that TKE+dQ will not drop below 0.5*TKE.
                 dQ_k = max(bQ * ((v1 * dQ_kp1 + dQdz_km1*dK_kp1) + (v2 * dK_k + tke_src)), cQcomp*(-0.5*tke_k))
                 dQ(II,jj,K) = dQ_k
 
+                ! Check whether the next layer will be affected by any nonzero kappas.
                 if ((itt_rino > 1) .and. (K > ke_s) .and. (dK_k == 0.0) .and. ((kap_k + kap_kp1) == 0.0)) then
                   ke_kappa = k-1 ; exit
                 endif
@@ -2005,10 +2068,10 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
 
             going = .false.
             if (iterating .and. do_Newton) then
-              if ((ke_kappa == nz) .and. (.not. abort_Newton)) then
-                dK(II,jj,nz+1) = 0.0 ; dKdQ(II,jj,nz+1) = 0.0
+              if ((ke_kappa == nzc) .and. (.not. abort_Newton)) then
+                dK(II,jj,nzc+1) = 0.0 ; dKdQ(II,jj,nzc+1) = 0.0
                 if (tke_noflux_bottom_BC) then
-                  K = nz+1
+                  K = nzc+1
                   aQ_km1 = aQ_k ; dQdz_km1 = dQdz_k ; aQ_k = 0.0
                   tke_src = h_Int(II,jj,K) * (kappa0*dz_h_Int(II,jj,K)*S2(II,jj,K) - &
                                               (tke_pred(II,jj,K) - q0)*TKE_decay(II,jj,K)) + &
@@ -2020,46 +2083,49 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                     abort_Newton = .true.
                   else
                     bQ = 1.0 / (aQ_k + (cQcomp*aQ_km1 + decay_term_Q))
+                    ! Ensure that TKE+dQ will not drop below 0.5*TKE.
                     dQ(II,jj,K) = max(bQ * ((v1 * dQ(II,jj,K-1) + dQdz_km1*dK(II,jj,K-1)) + tke_src), &
                                       -0.5*tke_pred(II,jj,K))
                     tke_pred(II,jj,K) = max(tke_pred(II,jj,K) + dQ(II,jj,K), TKE_min)
                   endif
                 else
-                  dQ(II,jj,nz+1) = 0.0
+                  dQ(II,jj,nzc+1) = 0.0
                 endif
               elseif (.not. abort_Newton) then
                 kb = ke_kappa
                 k_e1_need = kb + 2
                 if (k_e1_need < k_e1_done) then
-                  if (k_e1_done > nz + 1) then
-                    eden2_s = kappa0 * Idz(II,jj,nz)
+                  if (k_e1_done > nzc + 1) then
+                    eden2 = kappa0 * Idz(II,jj,nzc)
                     if (tke_noflux_bottom_BC) then
-                      eden1 = h_Int(II,jj,nz+1)*TKE_decay(II,jj,nz+1)
-                      I_eden = 1.0 / (eden2_s + eden1)
-                      e1(II,jj,nz+1) = eden2_s * I_eden ; ome_s = eden1 * I_eden
+                      eden1 = h_Int(II,jj,nzc+1)*TKE_decay(II,jj,nzc+1)
+                      I_eden = 1.0 / (eden2 + eden1)
+                      e1(II,jj,nzc+1) = eden2 * I_eden ; ome = eden1 * I_eden
                     else
-                      e1(II,jj,nz+1) = 0.0 ; ome_s = 1.0
+                      e1(II,jj,nzc+1) = 0.0 ; ome = 1.0
                     endif
-                    k_e1_done = nz + 1
+                    k_e1_done = nzc + 1
                   endif
                   k_hi = merge(k_e1_done-1, nz_max, single_col)
                   do K=k_hi,k_e1_need,-1
                     if (K >= k_e1_done) cycle
-                    eden1 = h_Int(II,jj,K)*TKE_decay(II,jj,K) + ome_s * eden2_s
-                    eden2_s = kappa0 * Idz(II,jj,k-1)
-                    I_eden = 1.0 / (eden2_s + eden1)
-                    e1(II,jj,K) = eden2_s * I_eden ; ome_s = eden1 * I_eden
+                    eden1 = h_Int(II,jj,K)*TKE_decay(II,jj,K) + ome * eden2
+                    eden2 = kappa0 * Idz(II,jj,k-1)
+                    I_eden = 1.0 / (eden2 + eden1)
+                    e1(II,jj,K) = eden2 * I_eden ; ome = eden1 * I_eden
                   enddo
                   k_e1_done = min(k_e1_done, k_e1_need)
                 endif
+                ! Alter the first-guess determination of dQ(K).
                 dQ(II,jj,kb+1) = dQ(II,jj,kb+1) / (1.0 - cQ(II,jj,kb+2)*e1(II,jj,kb+2))
                 tke_pred(II,jj,kb+1) = max(tke_pred(II,jj,kb+1) + dQ(II,jj,kb+1), TKE_min)
                 going = .true.
               endif
             endif
-            do K=ke_kappa+2,nz+1
+            do K=ke_kappa+2,nzc+1
               if (.not.going) exit
               dK(II,jj,K) = 0.0
+              ! Ensure that TKE+dQ will not drop below 0.5*TKE.
               dQ(II,jj,K) = max(e1(II,jj,K)*dQ(II,jj,K-1), -0.5*tke_pred(II,jj,K))
               tke_pred(II,jj,K) = max(tke_pred(II,jj,K) + dQ(II,jj,K), TKE_min)
               if (abs(dQ(II,jj,K)) < roundoff*tke_pred(II,jj,K)) going = .false.
@@ -2070,10 +2136,12 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
               dQ_kp1 = dQ(II,jj,ke_kappa+1) ; dK_kp1 = dK(II,jj,ke_kappa+1)
               do K=ke_kappa,2,-1
                 tke_k = tke_pred(II,jj,K) ; kap_k = kappa_pred(II,jj,K)
+                ! Ensure that TKE+dQ will not drop below 0.5*TKE.
                 dQ_k = max(dQ(II,jj,K) + (cQ(II,jj,K+1)*dQ_kp1 + dQmdK(II,jj,K+1) * dK_kp1), -0.5*tke_k)
                 dQ(II,jj,K) = dQ_k
                 tke_pred(II,jj,K) = max(tke_k + dQ_k, TKE_min)
                 dK_k = dK(II,jj,K) + (cK(II,jj,K+1)*dK_kp1 + dKdQ(II,jj,K) * dQ_k)
+                ! Truncate away negligibly small values of kappa.
                 if (dK_k <= kappa_trunc - kap_k) then
                   dK_k = -kap_k
                   kappa_pred(II,jj,K) = 0.0
@@ -2099,6 +2167,7 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
             ! Calculate TKE in columns not using Newton's method.
             if (iterating .and. .not.do_Newton) then
               kap_k = kappa_pred(II,jj,2)
+              ! aQ is the coupling between adjacent interfaces [Z T-1 ~> m s-1].
               aQ_k = (0.5*(kappa_pred(II,jj,1)+kap_k) + kappa0) * Idz(II,jj,1)
               dQ(II,jj,1) = -tke_pred(II,jj,1)
               if (tke_noflux_top_BC) then
@@ -2134,13 +2203,13 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
 
             k_exit = 0
             if (iterating .and. .not.do_Newton) then
-              if ((ke_tke == nz+1) .and. .not.(tke_noflux_bottom_BC)) then
-                tke_pred(II,jj,nz+1) = TKE_min
-                dQ(II,jj,nz+1) = 0.0
+              if ((ke_tke == nzc+1) .and. .not.(tke_noflux_bottom_BC)) then
+                tke_pred(II,jj,nzc+1) = TKE_min
+                dQ(II,jj,nzc+1) = 0.0
               else
                 k = ke_tke ; aQ_km1 = aQ_k
                 tke_src = dz_h_Int(II,jj,K)*kappa0*S2(II,jj,K) + q0*TKE_decay(II,jj,K)
-                if (K == nz+1) then
+                if (K == nzc+1) then
                   dQ(II,jj,K) = -tke_pred(II,jj,K)
                   bQ = 1.0 / (h_Int(II,jj,K)*TKE_decay(II,jj,K) + cQcomp*aQ_km1)
                   tke_pred(II,jj,K) = max(TKE_min, bQ * (h_Int(II,jj,K)*tke_src + aQ_km1*tke_pred(II,jj,K-1)))
@@ -2148,48 +2217,49 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                 else
                   k_e1_need = K + 1
                   if (k_e1_need < k_e1_done) then
-                    if (k_e1_done > nz + 1) then
-                      eden2_s = kappa0 * Idz(II,jj,nz)
+                    if (k_e1_done > nzc + 1) then
+                      eden2 = kappa0 * Idz(II,jj,nzc)
                       if (tke_noflux_bottom_BC) then
-                        eden1 = h_Int(II,jj,nz+1)*TKE_decay(II,jj,nz+1)
-                        I_eden = 1.0 / (eden2_s + eden1)
-                        e1(II,jj,nz+1) = eden2_s * I_eden ; ome_s = eden1 * I_eden
+                        eden1 = h_Int(II,jj,nzc+1)*TKE_decay(II,jj,nzc+1)
+                        I_eden = 1.0 / (eden2 + eden1)
+                        e1(II,jj,nzc+1) = eden2 * I_eden ; ome = eden1 * I_eden
                       else
-                        e1(II,jj,nz+1) = 0.0 ; ome_s = 1.0
+                        e1(II,jj,nzc+1) = 0.0 ; ome = 1.0
                       endif
-                      k_e1_done = nz + 1
+                      k_e1_done = nzc + 1
                     endif
                     k_hi = merge(k_e1_done-1, nz_max, single_col)
                     do K2=k_hi,k_e1_need,-1
                       if (K2 >= k_e1_done) cycle
-                      eden1 = h_Int(II,jj,K2)*TKE_decay(II,jj,K2) + ome_s * eden2_s
-                      eden2_s = kappa0 * Idz(II,jj,K2-1)
-                      I_eden = 1.0 / (eden2_s + eden1)
-                      e1(II,jj,K2) = eden2_s * I_eden ; ome_s = eden1 * I_eden
+                      eden1 = h_Int(II,jj,K2)*TKE_decay(II,jj,K2) + ome * eden2
+                      eden2 = kappa0 * Idz(II,jj,K2-1)
+                      I_eden = 1.0 / (eden2 + eden1)
+                      e1(II,jj,K2) = eden2 * I_eden ; ome = eden1 * I_eden
                     enddo
                     k_e1_done = min(k_e1_done, k_e1_need)
                   endif
                   aQ_k = (0.5*(kappa_pred(II,jj,K)+kappa_pred(II,jj,K+1)) + kappa0) * Idz(II,jj,k)
                   bQ = 1.0 / ((h_Int(II,jj,K)*TKE_decay(II,jj,K) + cQcomp*aQ_km1) + aQ_k)
                   cQ(II,jj,K+1) = aQ_k * bQ
+                  ! Account for all changes deeper in the water column.
                   dQ(II,jj,K) = -tke_pred(II,jj,K)
                   tke_pred(II,jj,K) = max((bQ * (h_Int(II,jj,K)*tke_src + aQ_km1*tke_pred(II,jj,K-1)) + &
                                       cQ(II,jj,K+1)*(tke_pred(II,jj,K+1) - e1(II,jj,K+1)*tke_pred(II,jj,K))) / &
                                      (1.0 - cQ(II,jj,K+1)*e1(II,jj,K+1)), TKE_min)
                   dQ(II,jj,K) = tke_pred(II,jj,K) + dQ(II,jj,K)
-                  k_exit = nz+2
+                  k_exit = nzc+2
                 endif
               endif
             endif
             if (k_exit > 0) then
-              do K=ke_tke+1,nz+1
+              do K=ke_tke+1,nzc+1
                 dQ(II,jj,K) = e1(II,jj,K)*dQ(II,jj,K-1)
                 tke_pred(II,jj,K) = max(tke_pred(II,jj,K) + dQ(II,jj,K), TKE_min)
                 if (abs(dQ(II,jj,K)) < roundoff*tke_pred(II,jj,K)) then
                   k_exit = K ; exit
                 endif
               enddo
-              do K2=k_exit+1,nz
+              do K2=k_exit+1,nzc
                 if (dQ(II,jj,K2) == 0.0) exit
                 dQ(II,jj,K2) = 0.0
               enddo
@@ -2208,6 +2278,10 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
               enddo
             endif
 
+            ! ----------------------------------------------------
+            ! Calculate kappa, here defined at interfaces.
+            ! ----------------------------------------------------
+
             ! Calculate kappa at interfaces.
             if (iterating .and. .not.do_Newton) then
               ke_kappa_prev = ke_kappa ; ks_kappa_prev = ks_kappa
@@ -2216,7 +2290,7 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
               need_ILd2 = (itt_rino > 1) .or. (stage /= 1) .or. (itt == max_KS_it)
               Idz_km1 = Idz(II,jj,1)
               kap_km1 = kappa_pred(II,jj,1)
-              do K=2,nz
+              do K=2,nzc
                 dK(II,jj,K) = -kappa_pred(II,jj,K)
                 if (need_ILd2) then
                   I_Ld2_k = dz_h_Int(II,jj,K)*(N2(II,jj,K)*Ilambda2 + f2_c) / &
@@ -2260,6 +2334,7 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
               enddo
               do K=ke_kappa-1,2,-1
                 kap_k = kappa_pred(II,jj,K) + cK(II,jj,K+1)*kap_kp1
+                ! Neglect values that are smaller than kappa_trunc.
                 if (kap_k <= kappa_trunc) then
                   kap_k = 0.0
                   kappa_pred(II,jj,K) = 0.0
@@ -2286,9 +2361,10 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
               enddo
             endif
 
-            ! Test kappa for convergence.
+            ! Test kappa for convergence...
             if (iterating) then
               if ((tol_err < Newton_err) .and. (.not.abort_Newton)) then
+                !  A lower tolerance is used to switch to Newton's method than to switch back.
                 Newton_test = Newton_err ; if (do_Newton) Newton_test = 2.0*Newton_err
                 within_tolerance = .true. ; do_Newton = .true.
                 do K=min(ks_kappa,ks_kappa_prev),max(ke_kappa,ke_kappa_prev)
@@ -2316,17 +2392,18 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
 
             if (iterating .and. abort_Newton) then
               do_Newton = .false. ; abort_Newton = .false.
+              ! We went to Newton too quickly last time, so restrict the tolerance.
               Newton_err = 0.5*Newton_err
-              ke_kappa_prev = nz
+              ke_kappa_prev = nzc
               KQ_stale = .true.
             endif
 
             if (iterating .and. within_tolerance) iterating = .false.
           enddo ! end itt_rino
 
-          need_KQ_out = (stage == 1) .or. ((stage == 3) .and. (dt_rem_col > dt_n))
+          need_KQ_out = (stage == 1) .or. ((stage == 3) .and. (dt_rem > dt_now))
           if (need_KQ_out .and. KQ_stale) then
-            do K=2,nz
+            do K=2,nzc
               if (kappa_pred(II,jj,K) > 0.0) then
                 K_Q(II,jj,K) = kappa_pred(II,jj,K) / max(tke_pred(II,jj,K), TKE_min)
               else
@@ -2345,40 +2422,42 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                 K_Q(II,jj,K) = 0.0
               endif
             enddo
-            do K=ke_kappa+1,nz+1 ; K_Q(II,jj,K) = 0.0 ; enddo
+            do K=ke_kappa+1,nzc+1 ; K_Q(II,jj,K) = 0.0 ; enddo
           endif
         endif ! end find_kappa_tke
 
         ! Stage-specific time-step selection / midpoint / averages
         if (stage == 1) then
           ks_k = ke_grid+1 ; ke_k = 0
-          do K=1,nz+1
+          do K=1,nzc+1
             tke(II,jj,K) = tke_pred(II,jj,K)
             kap_k = kappa_pred(II,jj,K)
             kappa(II,jj,K) = kap_k
-            if ((K >= 2) .and. (K <= nz)) then
+            if ((K >= 2) .and. (K <= nzc)) then
               if (kap_k > 0.0) then
                 if (K < ks_k) ks_k = K
                 ke_k = K
               endif
             endif
           enddo
-          if (ke_k == nz) kappa(II,jj,nz+1) = 0.0
+          if (ke_k == nzc) kappa(II,jj,nzc+1) = 0.0
 
           if (ke_k < ks_k) then
-            dt_w = dt_rem_col / dt ; dt_rem_col = 0.0
-            do K=1,nz+1
-              tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_w*tke(II,jj,K)
+            dt_wt = dt_rem / dt ; dt_rem = 0.0
+            do K=1,nzc+1
+              tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_wt*tke(II,jj,K)
             enddo
             col_active = .false. ; exit
           endif
 
-          kt = max(ks_k-1, 1) ; kb = min(ke_k, nz)
+          kt = max(ks_k-1, 1) ; kb = min(ke_k, nzc)
+          ! Determine how long to use this value of kappa (dt_now).
           if (itt == max_KS_it) then
-            dt_n = dt_rem_col
+            dt_now = dt_rem
           else
+            ! Limit dt_now so that |k_src(k)-kappa_src(k)| < tol * local_src(k)
             k_lo = merge(max(ks_k-1, 2), 2, single_col)
-            do K=k_lo,min(ke_k+1,nz)
+            do K=k_lo,min(ke_k+1,nzc)
               if (K < ks_k-1) cycle
               h_k = h_Int(II,jj,K)
               Idz_km1 = Idz(II,jj,k-1) ; Idz_k = Idz(II,jj,k)
@@ -2396,22 +2475,22 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
             enddo
 
             max_halvings = (max_KS_it+1-itt)/2
-            dt_t = dt_rem_col ; dt_i = 0.0
+            dt_test = dt_rem ; dt_inc = 0.0
             searching_col = (max_halvings > 0)
             halve_step = 1 ; ref_step = 0
             do itt_dt=1,max_halvings+dt_refinements
               if ((.not.searching_col) .and. (ref_step == 0)) exit
               if (searching_col) then
-                dt_half = 0.5*dt_t ; Idtt = 1.0 / dt_t
+                dt_half = 0.5*dt_test ; Idtt = 1.0 / dt_test
               else
-                dt_half = 0.5*(dt_t + dt_i) ; Idtt = 1.0 / (dt_t + dt_i)
+                dt_half = 0.5*(dt_test + dt_inc) ; Idtt = 1.0 / (dt_test + dt_inc)
               endif
 
               if (dt_half > 0.0) then
-                a_b_c = dt_half*(kappa(II,jj,kt+1)*I_dz_int(II,jj,kt+1))
+                a_b = dt_half*(kappa(II,jj,kt+1)*I_dz_int(II,jj,kt+1))
                 h_k = hlay(II,jj,kt)
-                b1 = 1.0 / (h_k + a_b_c)
-                c1(II,jj,kt+1) = a_b_c * b1 ; d1_c = h_k * b1
+                b1 = 1.0 / (h_k + a_b)
+                c1(II,jj,kt+1) = a_b * b1 ; d1 = h_k * b1
                 u_n = (b1 * h_k)*u(II,jj,kt) ; v_n = (b1 * h_k)*v(II,jj,kt)
                 T_n = (b1 * h_k)*T(II,jj,kt) ; S_n = (b1 * h_k)*Sal(II,jj,kt)
                 u_test(II,jj,kt) = u_n ; v_test(II,jj,kt) = v_n
@@ -2419,26 +2498,26 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                 k_lo = merge(kt+1, 2, single_col)
                 do K=k_lo,kb-1
                   if (K <= kt) cycle
-                  a_a = a_b_c
-                  a_b_c = dt_half*(kappa(II,jj,K+1)*I_dz_int(II,jj,K+1))
+                  a_a = a_b
+                  a_b = dt_half*(kappa(II,jj,K+1)*I_dz_int(II,jj,K+1))
                   h_k = hlay(II,jj,k)
-                  bd1 = h_k + d1_c*a_a
-                  b1 = 1.0 / (bd1 + a_b_c)
-                  c1(II,jj,K+1) = a_b_c * b1 ; d1_c = bd1 * b1
+                  bd1 = h_k + d1*a_a
+                  b1 = 1.0 / (bd1 + a_b)
+                  c1(II,jj,K+1) = a_b * b1 ; d1 = bd1 * b1
                   u_n = b1 * (h_k*u(II,jj,k) + a_a*u_n) ; u_test(II,jj,k) = u_n
                   v_n = b1 * (h_k*v(II,jj,k) + a_a*v_n) ; v_test(II,jj,k) = v_n
                   T_n = b1 * (h_k*T(II,jj,k) + a_a*T_n) ; T_test(II,jj,k) = T_n
                   S_n = b1 * (h_k*Sal(II,jj,k) + a_a*S_n) ; S_test(II,jj,k) = S_n
                 enddo
 
-                a_a = a_b_c
+                a_a = a_b
                 h_k = hlay(II,jj,kb)
-                b1 = 1.0 / (h_k + d1_c*a_a)
+                b1 = 1.0 / (h_k + d1*a_a)
                 T_kb = b1 * (h_k*T(II,jj,kb) + a_a*T_n)
                 S_kb = b1 * (h_k*Sal(II,jj,kb) + a_a*S_n)
-                if (kb == nz) then
-                  a_b_c = dt_half*(kappa(II,jj,nz+1)*I_dz_int(II,jj,nz+1))
-                  b1nz_0 = 1.0 / ((h_k + d1_c*a_a) + a_b_c)
+                if (kb == nzc) then
+                  a_b = dt_half*(kappa(II,jj,nzc+1)*I_dz_int(II,jj,nzc+1))
+                  b1nz_0 = 1.0 / ((h_k + d1*a_a) + a_b)
                 else
                   b1nz_0 = b1
                 endif
@@ -2465,7 +2544,7 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                   u_n = u_k ; v_n = v_k ; T_n = T_k ; S_n = S_k
                 enddo
               else
-                do k=1,nz
+                do k=1,nzc
                   u_test(II,jj,k) = u(II,jj,k) ; v_test(II,jj,k) = v(II,jj,k)
                   T_test(II,jj,k) = T(II,jj,k) ; S_test(II,jj,k) = Sal(II,jj,k)
                   if (abs(u_test(II,jj,k)) < vel_uf) u_test(II,jj,k) = 0.0
@@ -2493,16 +2572,16 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                 N2(II,jj,kt) = max(0.0, Idz_k * &
                   (dbuoy_dT(II,jj,kt) * (T(II,jj,kt-1)-T_n) + dbuoy_dS(II,jj,kt) * (Sal(II,jj,kt-1)-S_n)))
               endif
-              if (kb < nz) then
+              if (kb < nzc) then
                 Idz_k = I_dz_int(II,jj,kb+1)
                 S2(II,jj,kb+1) = (((u(II,jj,kb+1)-u_kb)**2) + ((v(II,jj,kb+1)-v_kb)**2)) * (L_to_Z*Idz_k)**2
                 N2(II,jj,kb+1) = max(0.0, Idz_k * &
                   (dbuoy_dT(II,jj,kb+1) * (T_kb-T(II,jj,kb+1)) + dbuoy_dS(II,jj,kb+1) * (S_kb-Sal(II,jj,kb+1))))
               endif
 
-              is_valid = .true.
+              valid_dt = .true.
               k_lo = merge(max(ks_k-1, 2), 2, single_col)
-              do K=k_lo,min(ke_k+1,nz)
+              do K=k_lo,min(ke_k+1,nzc)
                 if (K < ks_k-1) cycle
                 N2_k = N2(II,jj,K) ; S2_k = S2(II,jj,K)
                 if (N2_k < Ri_crit * S2_k) then
@@ -2511,57 +2590,57 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
                   if (searching_col .and. restr_tol) then
                     if ((K_src_test > min(tol_max(II,jj,K), k_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
                         (K_src_test < max(tol_min(II,jj,K), k_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
-                      is_valid = .false. ; exit
+                      valid_dt = .false. ; exit
                     endif
                   else
                     if ((K_src_test > max(tol_max(II,jj,K), k_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
                         (K_src_test < min(tol_min(II,jj,K), k_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
-                      is_valid = .false. ; exit
+                      valid_dt = .false. ; exit
                     endif
                   endif
                 else
                   if (0.0 < min(tol_min(II,jj,K), k_src(II,jj,K) - Idtt*tol_chg(II,jj,K))) then
-                    is_valid = .false. ; exit
+                    valid_dt = .false. ; exit
                   endif
                 endif
               enddo
 
               if (searching_col) then
-                if (is_valid) then
+                if (valid_dt) then
                   searching_col = .false.
-                  if (dt_t < dt_rem_col) then
-                    dt_i = 0.5*dt_t ; ref_step = 1
+                  if (dt_test < dt_rem) then
+                    dt_inc = 0.5*dt_test ; ref_step = 1
                   else
                     exit
                   endif
                 else
-                  dt_t = 0.5*dt_t
+                  dt_test = 0.5*dt_test
                   if (halve_step >= max_halvings) exit
                   halve_step = halve_step + 1
                 endif
               else
-                if (is_valid) dt_t = dt_t + dt_i
-                dt_i = 0.5*dt_i
+                if (valid_dt) dt_test = dt_test + dt_inc
+                dt_inc = 0.5*dt_inc
                 if (ref_step >= dt_refinements) exit
                 ref_step = ref_step + 1
               endif
             enddo
 
-            dt_n = min(dt_t*(1.0+kappa_tol_err)+dt_i, dt_rem_col)
-            if (dt_n < dt_rem_col) then
-              do K=2,nz
+            dt_now = min(dt_test*(1.0+kappa_tol_err)+dt_inc, dt_rem)
+            if (dt_now < dt_rem) then
+              do K=2,nzc
                 if ((K < ks_k-1) .or. (K > ke_k+1)) then
                   chg_by_k0 = kappa0 * ((Idz(II,jj,k-1)+Idz(II,jj,k)) / h_Int(II,jj,K) + I_Ld2(II,jj,K))
                   local_src(II,jj,K) = k_src(II,jj,K) + chg_by_k0
                 endif
-                local_src_avg(II,jj,K) = local_src_avg(II,jj,K) + dt_n * local_src(II,jj,K)
+                local_src_avg(II,jj,K) = local_src_avg(II,jj,K) + dt_now * local_src(II,jj,K)
               enddo
             endif
           endif
 
         elseif (stage == 2) then
           ks_k = ke_grid+1 ; ke_k = 0
-          do K=1,nz+1
+          do K=1,nzc+1
             if (ks_s <= ke_s) K_Q(II,jj,K) = K_Q_tmp(II,jj,K)
             kap_k = 0.5*(kappa(II,jj,K) + kappa_pred(II,jj,K))
             kappa_mid(II,jj,K) = kap_k
@@ -2570,41 +2649,41 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
               ke_k = K
             endif
           enddo
-          kt = max(ks_k-1, 1) ; kb = min(ke_k, nz)
+          kt = max(ks_k-1, 1) ; kb = min(ke_k, nzc)
 
         else ! stage == 3
-          dt_w = dt_n / dt ; dt_rem_col = dt_rem_col - dt_n
-          do K=1,nz+1
+          dt_wt = dt_now / dt ; dt_rem = dt_rem - dt_now
+          do K=1,nzc+1
             kap_k = 0.5*(kappa(II,jj,K) + kappa_pred(II,jj,K))
             kappa_mid(II,jj,K) = kap_k
-            kappa_avg(II,jj,K) = kappa_avg(II,jj,K) + kap_k*dt_w
-            tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_w*0.5*(tke_pred(II,jj,K) + tke(II,jj,K))
-            if (do_N2_mean) N2_mean(II,jj,K) = N2_mean(II,jj,K) + dt_w*N2(II,jj,K)
-            if (do_S2_mean) S2_mean(II,jj,K) = S2_mean(II,jj,K) + dt_w*S2(II,jj,K)
+            kappa_avg(II,jj,K) = kappa_avg(II,jj,K) + kap_k*dt_wt
+            tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_wt*0.5*(tke_pred(II,jj,K) + tke(II,jj,K))
+            if (do_N2_mean) N2_mean(II,jj,K) = N2_mean(II,jj,K) + dt_wt*N2(II,jj,K)
+            if (do_S2_mean) S2_mean(II,jj,K) = S2_mean(II,jj,K) + dt_wt*S2(II,jj,K)
             kappa(II,jj,K) = kappa_pred(II,jj,K)
           enddo
-          if (dt_rem_col <= 0.0) then
+          if (dt_rem <= 0.0) then
             col_active = .false. ; exit
           endif
-          kt = 1 ; kb = nz
+          kt = 1 ; kb = nzc
         endif
 
-        ! Project state forward by dt_n
+        ! Update the values of u, v, T, Sal, N2, and S2 for the next iteration.
         if (kt <= kb) then
           k_td_lo = min(k_td_lo, max(kt, 2))
-          k_td_hi = max(k_td_hi, min(kb+1, nz))
+          k_td_hi = max(k_td_hi, min(kb+1, nzc))
           k_ks_lo = min(k_ks_lo, max(kt, 2))
-          k_ks_hi = max(k_ks_hi, min(kb+1, nz))
-          if (dt_n > 0.0) then
+          k_ks_hi = max(k_ks_hi, min(kb+1, nzc))
+          if (dt_now > 0.0) then
             if (stage == 1) then
               kap_k = kappa(II,jj,kt+1)
             else
               kap_k = kappa_mid(II,jj,kt+1)
             endif
-            a_b_c = dt_n*(kap_k*I_dz_int(II,jj,kt+1))
+            a_b = dt_now*(kap_k*I_dz_int(II,jj,kt+1))
             h_k = hlay(II,jj,kt)
-            b1 = 1.0 / (h_k + a_b_c)
-            c1(II,jj,kt+1) = a_b_c * b1 ; d1_c = h_k * b1
+            b1 = 1.0 / (h_k + a_b)
+            c1(II,jj,kt+1) = a_b * b1 ; d1 = h_k * b1
             u_n = (b1 * h_k)*u(II,jj,kt) ; v_n = (b1 * h_k)*v(II,jj,kt)
             T_n = (b1 * h_k)*T(II,jj,kt) ; S_n = (b1 * h_k)*Sal(II,jj,kt)
             u_test(II,jj,kt) = u_n ; v_test(II,jj,kt) = v_n
@@ -2612,36 +2691,36 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
             k_lo = merge(kt+1, 2, single_col)
             do K=k_lo,kb-1
               if (K <= kt) cycle
-              a_a = a_b_c
+              a_a = a_b
               if (stage == 1) then
                 kap_k = kappa(II,jj,K+1)
               else
                 kap_k = kappa_mid(II,jj,K+1)
               endif
-              a_b_c = dt_n*(kap_k*I_dz_int(II,jj,K+1))
+              a_b = dt_now*(kap_k*I_dz_int(II,jj,K+1))
               h_k = hlay(II,jj,k)
-              bd1 = h_k + d1_c*a_a
-              b1 = 1.0 / (bd1 + a_b_c)
-              c1(II,jj,K+1) = a_b_c * b1 ; d1_c = bd1 * b1
+              bd1 = h_k + d1*a_a
+              b1 = 1.0 / (bd1 + a_b)
+              c1(II,jj,K+1) = a_b * b1 ; d1 = bd1 * b1
               u_n = b1 * (h_k*u(II,jj,k) + a_a*u_n) ; u_test(II,jj,k) = u_n
               v_n = b1 * (h_k*v(II,jj,k) + a_a*v_n) ; v_test(II,jj,k) = v_n
               T_n = b1 * (h_k*T(II,jj,k) + a_a*T_n) ; T_test(II,jj,k) = T_n
               S_n = b1 * (h_k*Sal(II,jj,k) + a_a*S_n) ; S_test(II,jj,k) = S_n
             enddo
 
-            a_a = a_b_c
+            a_a = a_b
             h_k = hlay(II,jj,kb)
-            b1 = 1.0 / (h_k + d1_c*a_a)
+            b1 = 1.0 / (h_k + d1*a_a)
             T_kb = b1 * (h_k*T(II,jj,kb) + a_a*T_n)
             S_kb = b1 * (h_k*Sal(II,jj,kb) + a_a*S_n)
-            if (kb == nz) then
+            if (kb == nzc) then
               if (stage == 1) then
-                kap_k = kappa(II,jj,nz+1)
+                kap_k = kappa(II,jj,nzc+1)
               else
-                kap_k = kappa_mid(II,jj,nz+1)
+                kap_k = kappa_mid(II,jj,nzc+1)
               endif
-              a_b_c = dt_n*(kap_k*I_dz_int(II,jj,nz+1))
-              b1nz_0 = 1.0 / ((h_k + d1_c*a_a) + a_b_c)
+              a_b = dt_now*(kap_k*I_dz_int(II,jj,nzc+1))
+              b1nz_0 = 1.0 / ((h_k + d1*a_a) + a_b)
             else
               b1nz_0 = b1
             endif
@@ -2676,7 +2755,7 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
               u_n = u_k ; v_n = v_k ; T_n = T_k ; S_n = S_k
             enddo
           else
-            do k=1,nz
+            do k=1,nzc
               u_test(II,jj,k) = u(II,jj,k) ; v_test(II,jj,k) = v(II,jj,k)
               T_test(II,jj,k) = T(II,jj,k) ; S_test(II,jj,k) = Sal(II,jj,k)
               if (abs(u_test(II,jj,k)) < vel_uf) u_test(II,jj,k) = 0.0
@@ -2701,15 +2780,15 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy
             T_kb = T_test(II,jj,kb) ; S_kb = S_test(II,jj,kb)
           endif
 
-          S2(II,jj,1) = 0.0 ; S2(II,jj,nz+1) = 0.0
-          N2(II,jj,1) = 0.0 ; N2(II,jj,nz+1) = 0.0
+          S2(II,jj,1) = 0.0 ; S2(II,jj,nzc+1) = 0.0
+          N2(II,jj,1) = 0.0 ; N2(II,jj,nzc+1) = 0.0
           if (kt > 1) then
             Idz_k = I_dz_int(II,jj,kt)
             S2(II,jj,kt) = (((u_n-u(II,jj,kt-1))**2) + ((v_n-v(II,jj,kt-1))**2)) * (L_to_Z*Idz_k)**2
             N2(II,jj,kt) = max(0.0, Idz_k * &
               (dbuoy_dT(II,jj,kt) * (T(II,jj,kt-1)-T_n) + dbuoy_dS(II,jj,kt) * (Sal(II,jj,kt-1)-S_n)))
           endif
-          if (kb < nz) then
+          if (kb < nzc) then
             Idz_k = I_dz_int(II,jj,kb+1)
             S2(II,jj,kb+1) = (((u(II,jj,kb+1)-u_kb)**2) + ((v(II,jj,kb+1)-v_kb)**2)) * (L_to_Z*Idz_k)**2
             N2(II,jj,kb+1) = max(0.0, Idz_k * &
