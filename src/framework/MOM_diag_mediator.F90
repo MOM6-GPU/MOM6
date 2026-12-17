@@ -544,6 +544,8 @@ subroutine set_axes_info(G, GV, US, param_file, diag_cs, set_vertical)
     ! Allocate these arrays since the size of the diagnostic array is now known
     allocate(diag_cs%diag_remap_cs(i)%h(G%isd:G%ied,G%jsd:G%jed, diag_cs%diag_remap_cs(i)%nz))
     allocate(diag_cs%diag_remap_cs(i)%h_extensive(G%isd:G%ied,G%jsd:G%jed, diag_cs%diag_remap_cs(i)%nz))
+    ! diag_remap_end unmaps h when it deallocates it, which happens early for coordinates that are not used.
+    !$omp target enter data map(alloc: diag_cs%diag_remap_cs(i)%h, diag_cs%diag_remap_cs(i)%h_extensive)
 
     ! This vertical coordinate has been configured so can be used.
     if (diag_remap_axes_configured(diag_cs%diag_remap_cs(i))) then
@@ -897,6 +899,10 @@ subroutine set_masks_for_axes(G, diag_cs)
         if (h_axes%mask3d(i,j,k) + h_axes%mask3d(i+1,j+1,k) + &
             h_axes%mask3d(i+1,j,k) + h_axes%mask3d(i,j+1,k) > 0.) axes%mask3d(I,J,k) = 1.
       enddo ; enddo ; enddo
+
+      ! The layer masks are used by the remapping and posting of fields on the device.
+      !$omp target enter data map(to: diag_cs%remap_axesTL(c)%mask3d, diag_cs%remap_axesCuL(c)%mask3d, &
+      !$omp                           diag_cs%remap_axesCvL(c)%mask3d, diag_cs%remap_axesBL(c)%mask3d)
     endif
   enddo
 
@@ -3685,12 +3691,17 @@ subroutine diag_mediator_init(G, GV, US, nz, param_file, diag_cs, doc_file_dir)
   diag_cs%tv => null()
 
   allocate(diag_cs%h_begin(G%isd:G%ied,G%jsd:G%jed,nz))
-  if (dz_diag_needed) allocate(diag_cs%dz_begin(G%isd:G%ied,G%jsd:G%jed,nz))
+  !$omp target enter data map(alloc: diag_cs%h_begin)
+  if (dz_diag_needed) then
+    allocate(diag_cs%dz_begin(G%isd:G%ied,G%jsd:G%jed,nz))
+    !$omp target enter data map(alloc: diag_cs%dz_begin)
+  endif
 #if defined(DEBUG) || defined(__DO_SAFETY_CHECKS__)
   allocate(diag_cs%h_old(G%isd:G%ied,G%jsd:G%jed,nz), source=0.0)
 #endif
   allocate(diag_cs%OBC_u(G%IsdB:G%IedB,G%jsd:G%jed), source=0)
   allocate(diag_cs%OBC_v(G%isd:G%ied,G%JsdB:G%JedB), source=0)
+  !$omp target enter data map(to: diag_cs%OBC_u, diag_cs%OBC_v)
 
   diag_cs%is = G%isc - (G%isd-1) ; diag_cs%ie = G%iec - (G%isd-1)
   diag_cs%js = G%jsc - (G%jsd-1) ; diag_cs%je = G%jec - (G%jsd-1)
@@ -3879,6 +3890,7 @@ subroutine diag_mediator_set_OBC_info(G, OBC_seg_u, OBC_seg_v, diag_cs)
     if (OBC_seg_v(i,J) > 0) diag_cs%OBC_v(i,J) = 1
     if (OBC_seg_v(i,J) < 0) diag_cs%OBC_v(i,J) = -1
   enddo ; enddo
+  !$omp target update to(diag_cs%OBC_u, diag_cs%OBC_v)
 
 end subroutine diag_mediator_set_OBC_info
 
@@ -4024,6 +4036,8 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
   if (update_extensive_local) then
     if (diag_cs%num_diag_coords > 0) diag_cs%h_begin(:,:,:) = diag_cs%h(:,:,:)
     if (dz_diag_needed) diag_cs%dz_begin(:,:,:) = dz_diag(:,:,:)
+    !$omp target update to(diag_cs%h_begin) if(diag_cs%num_diag_coords > 0)
+    !$omp target update to(diag_cs%dz_begin) if(dz_diag_needed)
     do m=1, diag_cs%num_diag_coords
       if (diag_cs%diag_remap_cs(m)%Z_based_coord) then
         call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, dz_diag, T_diag, S_diag, &
@@ -4170,8 +4184,10 @@ subroutine diag_mediator_end(time, diag_CS, end_diag_manager)
   deallocate(diag_cs%diags)
 
   do i=1, diag_cs%num_diag_coords
+    !$omp target exit data map(delete: diag_cs%diag_remap_cs(i)%h_extensive)
     call diag_remap_end(diag_cs%diag_remap_cs(i))
   enddo
+  !$omp target exit data map(delete: diag_cs%h_begin, diag_cs%dz_begin, diag_cs%OBC_u, diag_cs%OBC_v)
 
   call diag_grid_storage_end(diag_cs%diag_grid_temp)
   if (associated(diag_cs%mask3dTL)) then
@@ -4222,6 +4238,8 @@ subroutine diag_mediator_end(time, diag_CS, end_diag_manager)
 
   ! axes_grp masks may point to diag_cs masks, so do these after mask dealloc
   do i=1, diag_cs%num_diag_coords
+    !$omp target exit data map(delete: diag_cs%remap_axesTL(i)%mask3d, diag_cs%remap_axesCuL(i)%mask3d, &
+    !$omp                              diag_cs%remap_axesCvL(i)%mask3d, diag_cs%remap_axesBL(i)%mask3d)
     call axes_grp_end(diag_cs%remap_axesZL(i))
     call axes_grp_end(diag_cs%remap_axesZi(i))
     call axes_grp_end(diag_cs%remap_axesTL(i))
@@ -4456,6 +4474,7 @@ subroutine diag_copy_storage_to_diag(diag, grid_storage)
   do m = 1,grid_storage%num_diag_coords
     if (diag%diag_remap_cs(m)%nz > 0) &
       diag%diag_remap_cs(m)%h(:,:,:) = grid_storage%diag_grids(m)%h(:,:,:)
+    !$omp target update to(diag%diag_remap_cs(m)%h) if(diag%diag_remap_cs(m)%nz > 0)
   enddo
 
 end subroutine diag_copy_storage_to_diag
@@ -4489,6 +4508,7 @@ subroutine diag_restore_grids(diag)
   do m = 1,diag%num_diag_coords
     if (diag%diag_remap_cs(m)%nz > 0) &
       diag%diag_remap_cs(m)%h(:,:,:) = diag%diag_grid_temp%diag_grids(m)%h(:,:,:)
+    !$omp target update to(diag%diag_remap_cs(m)%h) if(diag%diag_remap_cs(m)%nz > 0)
   enddo
 
 end subroutine diag_restore_grids

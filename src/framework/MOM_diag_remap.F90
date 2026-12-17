@@ -149,6 +149,7 @@ end subroutine diag_remap_init
 subroutine diag_remap_end(remap_cs)
   type(diag_remap_ctrl), intent(inout) :: remap_cs !< Diag remapping control structure
 
+  !$omp target exit data map(delete: remap_cs%h)
   if (allocated(remap_cs%h)) deallocate(remap_cs%h)
 
   remap_cs%configured = .false.
@@ -403,6 +404,7 @@ subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_targe
 !      do k=1,nz ; h_target(i,j,k) = zInterfaces(K) - zInterfaces(K+1) ; enddo
 !    endif ; enddo ; enddo
   endif
+  !$omp target update to(h_target)
 
 end subroutine diag_remap_update
 
@@ -524,7 +526,9 @@ subroutine diag_remap_update_block(remap_cs, G, GV, h, T, S, eqn_of_state, botto
 
   !$omp target exit data map(release: h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
   !$omp target exit data map(release: T, S) if(is_rho)
-  !$omp target exit data map(from: h_target) map(release: bottom_depth, h)
+  ! The host copy of the grid is also used, by the remapping of the fields that are posted from the host.
+  !$omp target update from(h_target)
+  !$omp target exit data map(release: h_target, bottom_depth, h)
   deallocate(h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
 
 end subroutine diag_remap_update_block
