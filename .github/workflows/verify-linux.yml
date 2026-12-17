@@ -30,6 +30,13 @@ jobs:
 
     - name: Install packages used when generating documentation
       run: |
+        # Documentation dependencies use only Ubuntu repositories.
+        for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+          [ -f "$source" ] || continue
+          if grep -qF 'packages.microsoft.com' "$source"; then
+            sudo rm -- "$source"
+          fi
+        done
         sudo apt-get update
         sudo apt-get install python3-sphinx python3-lxml perl
         sudo apt-get install texlive-binaries texlive-base bibtool tex-common texlive-bibtex-extra
