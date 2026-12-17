@@ -61,7 +61,7 @@ use MOM_ALE,                   only : ALE_updateVerticalGridType, ALE_remap_init
 use MOM_ALE,                   only : ALE_remap_tracers, ALE_remap_velocities
 use MOM_ALE,                   only : ALE_remap_set_h_vel, ALE_remap_set_h_vel_via_dz
 use MOM_ALE,                   only : ALE_update_regrid_weights, pre_ALE_diagnostics, ALE_register_diags
-use MOM_ALE,                   only : ALE_set_extrap_boundaries
+use MOM_ALE,                   only : ALE_set_extrap_boundaries, pre_ALE_adjusts_state
 use MOM_ALE_sponge,            only : rotate_ALE_sponge, update_ALE_sponge_field
 use MOM_barotropic,            only : Barotropic_CS
 use MOM_boundary_update,       only : call_OBC_register, OBC_register_end, update_OBC_CS
@@ -935,9 +935,7 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
                            end_time_thermo, .true., Waves=Waves)
 
       if ( CS%use_ALE_algorithm ) then
-        !$omp target update from(u, v, h)
         call ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, CS%tv, dtdia, Time_local)
-        !$omp target update to(u, v, h)
       endif
 
       call post_diabatic_halo_updates(CS, G, GV, US, u, v, h, CS%tv)
@@ -1056,9 +1054,7 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
                            Time_local, .false., Waves=Waves)
 
       if ( CS%use_ALE_algorithm ) then
-        !$omp target update from(u, v, h)
         call ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, CS%tv, dtdia, Time_local)
-        !$omp target update to(u, v, h)
       endif
 
       ! UMW NOTE: These transfers are needed to prevent excessive transfers in the group
@@ -1309,7 +1305,10 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
   call cpu_clock_begin(id_clock_dynamics)
 
   call cpu_clock_begin(id_clock_stoch)
-  if (CS%use_stochastic_EOS) call MOM_stoch_eos_run(G, u, v, dt, Time_local, CS%stoch_eos_CS)
+  if (CS%use_stochastic_EOS) then
+    !$omp target update from(u, v)
+    call MOM_stoch_eos_run(G, u, v, dt, Time_local, CS%stoch_eos_CS)
+  endif
   call cpu_clock_end(id_clock_stoch)
 
   call cpu_clock_begin(id_clock_varT)
@@ -2039,9 +2038,12 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
   logical :: PCM_cell(SZI_(G),SZJ_(G),SZK_(GV)) ! If true, PCM remapping should be used in a cell.
   logical :: use_ice_shelf ! Needed for selecting the right ALE interface.
   logical :: debug_redundant ! If true, check redundant values on PE boundaries when debugging.
+  !$ logical :: adjust_state ! If true, pre_ALE_adjustments may change h and the tracers on the host.
   logical :: showCallTree
   type(group_pass_type) :: pass_T_S_h
+  type(group_pass_type) :: pass_h_new ! A group halo pass for the old and new thicknesses
   integer :: i, j, k, is, ie, js, je, nz
+  !$ integer :: m, ntr
 
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec ; nz = GV%ke
   use_ice_shelf = .false.
@@ -2057,22 +2059,34 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
   ! The routine 'ALE_regrid' can be found in 'MOM_ALE.F90'.
   call enable_averages(dtdia, Time_end_thermo, CS%diag)
 
+  call preAle_tracer_diagnostics(CS%tracer_Reg, G, GV)
+
+  ! The regridding and remapping work on the device, where the tracers are copied once.
+  !$ ntr = 0 ; if (associated(CS%tracer_Reg)) ntr = CS%tracer_Reg%ntr
+  !$omp target enter data map(alloc: h_new, dzRegrid, h_old_u, h_old_v, h_new_u, h_new_v, PCM_cell)
+  !$ do m=1,ntr
+    !$omp target enter data map(to: CS%tracer_Reg%Tr(m)%t)
+  !$ enddo
+
   call cpu_clock_begin(id_clock_pass)
   if (associated(tv%T)) &
     call create_group_pass(pass_T_S_h, tv%T, G%Domain, To_All+Omit_Corners, halo=1)
   if (associated(tv%S)) &
     call create_group_pass(pass_T_S_h, tv%S, G%Domain, To_All+Omit_Corners, halo=1)
   call create_group_pass(pass_T_S_h, h, G%Domain, To_All+Omit_Corners, halo=1)
-  call do_group_pass(pass_T_S_h, G%Domain)
+  call do_group_pass(pass_T_S_h, G%Domain, omp_offload=.true.)
   call cpu_clock_end(id_clock_pass)
 
-  call preAle_tracer_diagnostics(CS%tracer_Reg, G, GV)
-
   if (CS%use_particles) then
+    !$omp target update from(h)
     call particles_to_z_space(CS%particles, h)
   endif
 
   if (CS%debug) then
+    !$omp target update from(u, v, h)
+    !$ do m=1,ntr
+      !$omp target update from(CS%tracer_Reg%Tr(m)%t)
+    !$ enddo
     call MOM_state_chksum("Pre-ALE ", u, v, h, CS%uh, CS%vh, G, GV, US, omit_corners=.true.)
     call hchksum(tv%T,"Pre-ALE T", G%HI, haloshift=1, omit_corners=.true., unscale=US%C_to_degC)
     call hchksum(tv%S,"Pre-ALE S", G%HI, haloshift=1, omit_corners=.true., unscale=US%S_to_ppt)
@@ -2084,9 +2098,18 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
   call pre_ALE_diagnostics(G, GV, US, h, u, v, tv, CS%ALE_CSp)
   call ALE_update_regrid_weights(dtdia, CS%ALE_CSp)
   ! Do any necessary adjustments ot the state prior to remapping.
+  !$ adjust_state = pre_ALE_adjusts_state(CS%ALE_CSp)
+  !$omp target update from(h) if(adjust_state)
+  !$ do m=1,ntr
+    !$omp target update from(CS%tracer_Reg%Tr(m)%t) if(adjust_state)
+  !$ enddo
   call pre_ALE_adjustments(G, GV, US, h, tv, CS%tracer_Reg, CS%ALE_CSp, u, v)
+  !$omp target update to(h) if(adjust_state)
+  !$ do m=1,ntr
+    !$omp target update to(CS%tracer_Reg%Tr(m)%t) if(adjust_state)
+  !$ enddo
   ! Adjust the target grids for diagnostics, in case there have been thickness adjustments.
-  call diag_update_remap_grids(CS%diag)
+  call diag_update_remap_grids(CS%diag, state_on_device=.true.)
 
   if (use_ice_shelf) then
     call ALE_regrid(G, GV, US, h, h_new, dzRegrid, tv, CS%ALE_CSp, CS%frac_shelf_h, PCM_cell)
@@ -2121,12 +2144,16 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
     endif
 
     if (associated(CS%OBC) .or. associated(CS%visc%Kv_shear_Bu)) then
-      call pass_var(h, G%Domain, complete=.false.)
-      call pass_var(h_new, G%Domain, complete=.true.)
+      call create_group_pass(pass_h_new, h, G%Domain)
+      call create_group_pass(pass_h_new, h_new, G%Domain)
+      call do_group_pass(pass_h_new, G%Domain, omp_offload=.true.)
     endif
 
-    if (associated(CS%OBC)) &
+    if (associated(CS%OBC)) then
+      ! The open boundary fields are remapped on the host.
+      !$omp target update from(h, h_new, PCM_cell)
       call remap_OBC_fields(G, GV, h, h_new, CS%OBC, PCM_cell=PCM_cell)
+    endif
 
     call remap_vertvisc_aux_vars(G, GV, CS%visc, h, h_new, CS%ALE_CSp, CS%OBC)
     if (associated(CS%visc%Kv_shear)) &
@@ -2134,16 +2161,21 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
   endif
 
   ! Replace the old grid with new one.  All remapping must be done by this point in the code.
-  !$OMP parallel do default(shared)
-  do k=1,nz ; do j=js-1,je+1 ; do i=is-1,ie+1
+  do concurrent (k=1:nz, j=js-1:je+1, i=is-1:ie+1)
     h(i,j,k) = h_new(i,j,k)
-  enddo ; enddo ; enddo
+  enddo
+
+  !$ do m=1,ntr
+    !$omp target exit data map(from: CS%tracer_Reg%Tr(m)%t)
+  !$ enddo
+  !$omp target exit data map(release: h_new, dzRegrid, h_old_u, h_old_v, h_new_u, h_new_v, PCM_cell)
 
   if (showCallTree) call callTree_waypoint("finished ALE_regrid (ALE_regridding_and_remapping)")
   call cpu_clock_end(id_clock_ALE)
 
   ! Update derived thermodynamic quantities.
   if (allocated(CS%tv%SpV_avg)) then
+    !$omp target update from(h)
     call calc_derived_thermo(CS%tv, CS%h, G, GV, US, halo=1, debug=CS%debug)
   endif
 
@@ -2151,11 +2183,12 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
   ! for vertical remapping may need to be regenerated.  In non-Boussinesq mode,
   ! calc_derived_thermo needs to be called before diag_update_remap_grids.
   ! This needs to happen after the H update and before the next post_data.
-  call diag_update_remap_grids(CS%diag)
+  call diag_update_remap_grids(CS%diag, state_on_device=.true.)
 
   call postALE_tracer_diagnostics(CS%tracer_Reg, G, GV, CS%diag, dtdia)
 
   if (CS%debug .and. CS%use_ALE_algorithm) then
+    !$omp target update from(u, v, h)
     call MOM_state_chksum("Post-ALE ", u, v, h, CS%uh, CS%vh, G, GV, US)
     call hchksum(tv%T, "Post-ALE T", G%HI, haloshift=1, unscale=US%C_to_degC)
     call hchksum(tv%S, "Post-ALE S", G%HI, haloshift=1, unscale=US%S_to_ppt)
@@ -2163,6 +2196,7 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
       call check_redundant("Post-ALE ", u, v, G, unscale=US%L_T_to_m_s)
   endif
   if (CS%debug) then
+    !$omp target update from(u, v, h)
     call uvchksum("Post-ALE, Post-diabatic u", u, v, G%HI, haloshift=2, unscale=US%L_T_to_m_s)
     call hchksum(h, "Post-ALE, Post-diabatic h", G%HI, haloshift=1, unscale=GV%H_to_MKS)
     !$omp target update from(CS%uhtr, CS%vhtr)
@@ -2530,6 +2564,7 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
 # include "version_variable.h"
 
   integer :: i, j, k, m, is, ie, js, je, isd, ied, jsd, jed, nz
+  !$ integer :: ntr
   integer :: IsdB, IedB, JsdB, JedB
   real    :: dtbt              ! If negative, this specifies the barotropic timestep as a fraction
                                ! of the maximum stable value [nondim].
@@ -3698,6 +3733,12 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
     call pre_ALE_adjustments(G, GV, US, CS%h, CS%tv, CS%tracer_Reg, CS%ALE_CSp, CS%u, CS%v)
 
     call callTree_waypoint("Calling ALE_regrid() to remap initial conditions (initialize_MOM)")
+    ! The initial state is on the host, but the ALE routines use the device copies of mapped arrays.
+    !$omp target update to(CS%u, CS%v, CS%h)
+    !$ ntr = 0 ; if (associated(CS%tracer_Reg)) ntr = CS%tracer_Reg%ntr
+    !$ do m=1,ntr
+      !$omp target update to(CS%tracer_Reg%Tr(m)%t)
+    !$ enddo
     allocate(h_new(isd:ied, jsd:jed, nz), source=0.0)
     allocate(dzRegrid(isd:ied, jsd:jed, nz+1), source=0.0)
     allocate(PCM_cell(isd:ied, jsd:jed, nz), source=.false.)
@@ -3725,6 +3766,10 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
 
     ! Remap the velocity components.
     call ALE_remap_velocities(CS%ALE_CSp, G, GV, h_old_u, h_old_v, h_new_u, h_new_v, CS%u, CS%v, CS%debug)
+    !$omp target update from(CS%u, CS%v)
+    !$ do m=1,ntr
+      !$omp target update from(CS%tracer_Reg%Tr(m)%t)
+    !$ enddo
 
     if (allocated(CS%tv%SpV_avg)) CS%tv%valid_SpV_halo = -1   ! Record that SpV_avg is no longer valid.
 

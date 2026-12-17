@@ -12,8 +12,19 @@ runs:
     - name: Install Ubuntu Linux packages
       shell: bash
       run: |
+        echo "::group::Ubuntu runner and APT sources"
+        cat /etc/os-release
+        printf 'Runner image: %s (%s)\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+        for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+          if [ -f "$source" ]; then
+            printf '\n--- %s ---\n' "$source"
+            cat "$source"
+          fi
+        done
+        echo "::endgroup::"
         echo "::group::Install linux packages"
         sudo apt-get update
+        apt-cache policy netcdf-bin
         sudo apt-get install netcdf-bin
         sudo apt-get install libnetcdf-dev
         sudo apt-get install libnetcdff-dev
