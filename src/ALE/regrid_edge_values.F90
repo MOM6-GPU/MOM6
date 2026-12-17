@@ -9,6 +9,7 @@ module regrid_edge_values
 use MOM_error_handler, only : MOM_error, FATAL
 use regrid_solvers, only : solve_linear_system, linear_solver
 use regrid_solvers, only : solve_tridiagonal_system, solve_diag_dominant_tridiag
+use regrid_solvers, only : solve_diag_dominant_tridiag_block
 use polynomial_functions, only : evaluation_polynomial
 
 implicit none ; private
@@ -20,7 +21,7 @@ public bound_edge_values, average_discontinuous_edge_values, check_discontinuous
 public bound_edge_values_block, average_discontinuous_edge_values_block, check_discontinuous_edge_values_block
 public edge_values_explicit_h2, edge_values_explicit_h4, edge_values_explicit_h4cw
 public edge_values_explicit_h2_block, edge_values_explicit_h4_block
-public edge_values_implicit_h4, edge_values_implicit_h6
+public edge_values_implicit_h4, edge_values_implicit_h6, edge_values_implicit_h4_block
 public edge_slopes_implicit_h3, edge_slopes_implicit_h5
 
 ! The following parameter is used to avoid singular matrices for boundary
@@ -598,25 +599,7 @@ subroutine edge_values_explicit_h4_block(nib, njb, iie, jje, do_ij, nk, n0, n0ma
   real :: I_h12                 ! The inverse of the sum of the two central thicknesses [H-1]
   real :: I_h012, I_h123        ! Inverses of sums of three successive thicknesses [H-1]
   real :: I_den_et2, I_den_et3  ! Inverses of denominators in edge value terms [H-2]
-  ! These are the variables of end_value_h4
-  real :: dz1, dz2, dz3, dz4    ! The limited thicknesses of the 4 layers next to the edge [H]
-  real :: u1, u2, u3, u4        ! The average properties of the 4 layers next to the edge [A]
-  real :: C1, C2, C3, C4        ! The four coefficients of a 4th order polynomial fit, in units that
-                                ! vary with the index (n) as [A H-(n-1)]
-  real :: W11, W21, W31, W12, W22, W32, W13, W23, W33, W14, W24, W34 ! The weights of successive u
-                                ! differences in the 4 closed form expressions, in units that vary
-                                ! with the second index (n) as [H-(n-1)]
-  real :: hh1, hh2, hh3, hh4    ! Copies of the layer thicknesses [H]
-  real :: h12, h23, h34         ! Sums of two successive thicknesses [H]
-  real :: h123, h234            ! Sums of three successive thicknesses [H]
-  real :: h1234                 ! Sums of all four thicknesses [H]
-  real :: I_hh12, I_h23, I_h34  ! The inverses of sums of two thicknesses [H-1]
-  real :: I_hh123, I_h234       ! The inverse of the sum of three thicknesses [H-1]
-  real :: I_h1234               ! The inverse of the sum of all four thicknesses [H-1]
-  real :: I_denom               ! The inverse of the denominator some expressions [H-3]
-  real :: I_denB3               ! The inverse of the product of three sums of thicknesses [H-3]
-  real, parameter :: min_frac = 1.0e-6 ! The square of min_frac should be much larger than roundoff [nondim]
-  integer :: N, iend, ii, jj, i
+  integer :: ii, jj, i
 
   ! Loop on interior cells
   if (n0max >= 4) then ; do concurrent (i=3:n0max-1, jj=1:jje, ii=1:iie, do_ij(ii,jj) .and. (i < n0(ii,jj))) &
@@ -647,6 +630,49 @@ subroutine edge_values_explicit_h4_block(nib, njb, iie, jje, do_ij, nk, n0, n0ma
     edge_val(ii,jj,i,1) = (et1 + (et2 + et3)) / ((h0 + h1) + (h2 + h3))
     edge_val(ii,jj,i-1,2) = edge_val(ii,jj,i,1)
   enddo ; endif
+
+  call end_values_h4_block(nib, njb, iie, jje, do_ij, nk, n0, h, u, edge_val, h_neglect)
+
+end subroutine edge_values_explicit_h4_block
+
+!> Set the two edge values of the first and last cells for a block of columns that each have their
+!! own number of cells, at least 4, from the one-sided 4th order polynomial fits that
+!! edge_values_explicit_h4 and edge_values_implicit_h4 use with answer dates of 20190101 or later.
+!! The expressions of end_value_h4 are copied in.
+subroutine end_values_h4_block(nib, njb, iie, jje, do_ij, nk, n0, h, u, edge_val, h_neglect)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)    :: do_ij(nib,njb)         !< True for the columns to work on
+  integer, intent(in)    :: nk                     !< The third dimension of the block arrays
+  integer, intent(in)    :: n0(nib,njb)            !< The number of cells in each column, from 4 to nk
+  real,    intent(in)    :: h(nib,njb,nk)          !< cell widths [H]
+  real,    intent(in)    :: u(nib,njb,nk)          !< cell average properties in arbitrary units [A]
+  real,    intent(inout) :: edge_val(nib,njb,nk,2) !< Returned edge values [A]; the fourth index
+                                                   !! is for the two edges of each cell.
+  real,    intent(in)    :: h_neglect              !< A negligibly small width [H]
+
+  ! Local variables
+  ! These are the variables of end_value_h4
+  real :: dz1, dz2, dz3, dz4    ! The limited thicknesses of the 4 layers next to the edge [H]
+  real :: u1, u2, u3, u4        ! The average properties of the 4 layers next to the edge [A]
+  real :: C1, C2, C3, C4        ! The four coefficients of a 4th order polynomial fit, in units that
+                                ! vary with the index (n) as [A H-(n-1)]
+  real :: W11, W21, W31, W12, W22, W32, W13, W23, W33, W14, W24, W34 ! The weights of successive u
+                                ! differences in the 4 closed form expressions, in units that vary
+                                ! with the second index (n) as [H-(n-1)]
+  real :: hh1, hh2, hh3, hh4    ! Copies of the layer thicknesses [H]
+  real :: h12, h23, h34         ! Sums of two successive thicknesses [H]
+  real :: h123, h234            ! Sums of three successive thicknesses [H]
+  real :: h1234                 ! Sums of all four thicknesses [H]
+  real :: I_hh12, I_h23, I_h34  ! The inverses of sums of two thicknesses [H-1]
+  real :: I_hh123, I_h234       ! The inverse of the sum of three thicknesses [H-1]
+  real :: I_h1234               ! The inverse of the sum of all four thicknesses [H-1]
+  real :: I_denom               ! The inverse of the denominator some expressions [H-3]
+  real :: I_denB3               ! The inverse of the product of three sums of thicknesses [H-3]
+  real, parameter :: min_frac = 1.0e-6 ! The square of min_frac should be much larger than roundoff [nondim]
+  integer :: N, iend, ii, jj
 
   ! Determine the two edge values of the first (iend=1) and last (iend=2) cells, using a coordinate
   ! system that sets the origin at the outer interface.
@@ -720,7 +746,7 @@ subroutine edge_values_explicit_h4_block(nib, njb, iie, jje, do_ij, nk, n0, n0ma
     endif
   enddo
 
-end subroutine edge_values_explicit_h4_block
+end subroutine end_values_h4_block
 
 !> Compute h4 edge values (explicit fourth order accurate)
 !! in the same units as u.
@@ -1003,6 +1029,84 @@ subroutine edge_values_implicit_h4( N, h, u, edge_val, h_neglect, answer_date )
   edge_val(N,2) = tri_x(N+1)
 
 end subroutine edge_values_implicit_h4
+
+!> Compute the implicit h4 edge values for a block of columns, with the cells in the last array
+!! index, as edge_values_implicit_h4 does with answer dates of 20190101 or later.
+subroutine edge_values_implicit_h4_block(nib, njb, iie, jje, do_ij, N, n0, h, u, edge_val, h_neglect)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)    :: do_ij(nib,njb)        !< True for the columns to work on
+  integer, intent(in)    :: N                     !< Number of cells, at least 4
+  integer, intent(in)    :: n0(nib,njb)           !< The number of cells in each column, all N
+  real,    intent(in)    :: h(nib,njb,N)          !< cell widths [H]
+  real,    intent(in)    :: u(nib,njb,N)          !< cell average properties in arbitrary units [A]
+  real,    intent(inout) :: edge_val(nib,njb,N,2) !< Returned edge values [A]; the fourth index
+                                                  !! is for the two edges of each cell.
+  real,    intent(in)    :: h_neglect             !< A negligibly small width [H]
+
+  ! Local variables
+  real :: h0, h1                ! cell widths [H]
+  real :: alpha, beta           ! stencil coefficients [nondim]
+  real :: I_h2, abmix           ! stencil coefficients [nondim]
+  real :: a, b                  ! Combinations of stencil coefficients [nondim]
+  real :: tri_l(nib,njb,N+1)    ! tridiagonal system (lower diagonal) [nondim]
+  real :: tri_c(nib,njb,N+1)    ! tridiagonal system central value [nondim], with tri_d = tri_c+tri_l+tri_u
+  real :: tri_u(nib,njb,N+1)    ! tridiagonal system (upper diagonal) [nondim]
+  real :: tri_b(nib,njb,N+1)    ! tridiagonal system (right hand side) [A]
+  real :: tri_x(nib,njb,N+1)    ! tridiagonal system (solution vector) [A]
+  integer :: ii, jj, i
+
+  !$omp target enter data map(alloc: tri_l, tri_c, tri_u, tri_b, tri_x)
+
+  ! Loop on cells (except last one)
+  do concurrent (i=1:N-1, jj=1:jje, ii=1:iie, do_ij(ii,jj)) &
+      DO_LOCALITY(local(h0, h1, alpha, beta, I_h2, abmix, a, b))
+    ! Get cell widths
+    h0 = max(h(ii,jj,i), h_neglect)
+    h1 = max(h(ii,jj,i+1), h_neglect)
+    ! The 1e-12 here attempts to balance truncation errors from the differences of
+    ! large numbers against errors from approximating thin layers as non-vanishing.
+    if (abs(h0) < 1.0e-12*abs(h1)) h0 = 1.0e-12*h1
+    if (abs(h1) < 1.0e-12*abs(h0)) h1 = 1.0e-12*h0
+    I_h2 = 1.0 / ((h0 + h1)**2)
+    alpha = (h1 * h1) * I_h2
+    beta = (h0 * h0) * I_h2
+    abmix = (h0 * h1) * I_h2
+    a = 2.0 * alpha * ( alpha + 2.0 * beta + 3.0 * abmix )
+    b = 2.0 * beta * ( beta + 2.0 * alpha + 3.0 * abmix )
+
+    tri_c(ii,jj,i+1) = 2.0*abmix  ! = 1.0 - alpha - beta
+    tri_l(ii,jj,i+1) = alpha
+    tri_u(ii,jj,i+1) = beta
+
+    tri_b(ii,jj,i+1) = a * u(ii,jj,i) + b * u(ii,jj,i+1)
+  enddo ! end loop on cells
+
+  ! Boundary conditions: end_values_h4_block sets the first and last edge values, and its other
+  ! edge values are replaced by the solution below.
+  call end_values_h4_block(nib, njb, iie, jje, do_ij, N, n0, h, u, edge_val, h_neglect)
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+    tri_b(ii,jj,1) = edge_val(ii,jj,1,1)  ! Set the first edge value.
+    tri_c(ii,jj,1) = 1.0
+    tri_u(ii,jj,1) = 0.0 ! tri_l(1) = 0.0
+    tri_b(ii,jj,N+1) = edge_val(ii,jj,N,2) ! Set the last edge value
+    tri_c(ii,jj,N+1) = 1.0
+    tri_l(ii,jj,N+1) = 0.0 ! tri_u(N+1) = 0.0
+  enddo
+
+  ! Solve tridiagonal system and assign edge values
+  call solve_diag_dominant_tridiag_block(nib, njb, iie, jje, do_ij, tri_l, tri_c, tri_u, tri_b, tri_x, N+1)
+
+  do concurrent (i=1:N, jj=1:jje, ii=1:iie, do_ij(ii,jj))
+    edge_val(ii,jj,i,1) = tri_x(ii,jj,i)
+    edge_val(ii,jj,i,2) = tri_x(ii,jj,i+1)
+  enddo
+
+  !$omp target exit data map(release: tri_l, tri_c, tri_u, tri_b, tri_x)
+
+end subroutine edge_values_implicit_h4_block
 
 !> Determine a one-sided 4th order polynomial fit of u to the data points for the purposes of specifying
 !! edge values, as described in the appendix of White and Adcroft JCP 2008.

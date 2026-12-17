@@ -15,7 +15,7 @@ use regrid_edge_values, only : edge_values_explicit_h4, edge_values_implicit_h4
 use regrid_edge_values, only : edge_values_explicit_h4cw
 use regrid_edge_values, only : edge_values_implicit_h4, edge_values_implicit_h6
 use regrid_edge_values, only : edge_slopes_implicit_h3, edge_slopes_implicit_h5
-use regrid_edge_values, only : edge_values_explicit_h4_block
+use regrid_edge_values, only : edge_values_explicit_h4_block, edge_values_implicit_h4_block
 use PCM_functions, only : PCM_reconstruction, PCM_reconstruction_block
 use PLM_functions, only : PLM_reconstruction, PLM_boundary_extrapolation, PLM_reconstruction_block
 use PPM_functions, only : PPM_reconstruction, PPM_boundary_extrapolation, PPM_reconstruction_block
@@ -234,9 +234,9 @@ subroutine extract_member_remapping_CS(CS, remapping_scheme, degree, boundary_ex
 
 end subroutine extract_member_remapping_CS
 
-!> Returns true if the block remapping routines support the settings in CS: the PCM, PLM or PPM_H4
-!! schemes (PPM_H4 with answer dates of 20190101 or later), no boundary extrapolation, and no checks
-!! of the reconstructions or remapping.
+!> Returns true if the block remapping routines support the settings in CS: the PCM, PLM, PPM_H4 or
+!! PPM_IH4 schemes (PPM_H4 and PPM_IH4 with answer dates of 20190101 or later), no boundary
+!! extrapolation, and no checks of the reconstructions or remapping.
 logical function remapping_block_supported(CS, reason)
   type(remapping_CS),         intent(in)  :: CS     !< Remapping control structure
   character(len=*), optional, intent(out) :: reason !< The first unsupported setting, or blank
@@ -245,10 +245,12 @@ logical function remapping_block_supported(CS, reason)
 
   mesg = ""
   if ((CS%remapping_scheme /= REMAPPING_PCM) .and. (CS%remapping_scheme /= REMAPPING_PLM) .and. &
-      (CS%remapping_scheme /= REMAPPING_PPM_H4)) then
-    mesg = "only the PCM, PLM and PPM_H4 remapping schemes are supported."
+      (CS%remapping_scheme /= REMAPPING_PPM_H4) .and. (CS%remapping_scheme /= REMAPPING_PPM_IH4)) then
+    mesg = "only the PCM, PLM, PPM_H4 and PPM_IH4 remapping schemes are supported."
   elseif ((CS%remapping_scheme == REMAPPING_PPM_H4) .and. (CS%answer_date < 20190101)) then
     mesg = "PPM_H4 needs REMAPPING_ANSWER_DATE of 20190101 or later."
+  elseif ((CS%remapping_scheme == REMAPPING_PPM_IH4) .and. (CS%answer_date < 20190101)) then
+    mesg = "PPM_IH4 needs REMAPPING_ANSWER_DATE of 20190101 or later."
   elseif (CS%boundary_extrapolation) then
     mesg = "boundary extrapolation is not supported."
   elseif (CS%check_reconstruction .or. CS%check_remapping) then
@@ -641,7 +643,7 @@ subroutine build_reconstructions_1d( CS, n0, h0, u0, ppoly_r_coefs, &
 
 end subroutine build_reconstructions_1d
 
-!> Creates the PCM, PLM or PPM_H4 polynomial reconstructions of a block of columns, as in
+!> Creates the PCM, PLM, PPM_H4 or PPM_IH4 polynomial reconstructions of a block of columns, as in
 !! build_reconstructions_1d, with the cells in the last array index.
 subroutine build_reconstructions_block(CS, nib, njb, iie, jje, n0, do_ij, h0, u0, ppoly_r_coefs, &
                                        ppoly_r_E, slp, mslp, iMethod, PCM_cell)
@@ -699,9 +701,18 @@ subroutine build_reconstructions_block(CS, nib, njb, iie, jje, n0, do_ij, h0, u0
                                     ppoly_r_coefs, CS%h_neglect, answer_date=CS%answer_date)
       !$omp target exit data map(release: n0_ij)
       iMethod = INTEGRATION_PPM ; local_degree = 2
+    case ( REMAPPING_PPM_IH4 )
+      !$omp target enter data map(alloc: n0_ij)
+      do concurrent (jj=1:jje, ii=1:iie) ; n0_ij(ii,jj) = n0 ; enddo
+      call edge_values_implicit_h4_block(nib, njb, iie, jje, do_ij, n0, n0_ij, h0, u0, ppoly_r_E, &
+                                         CS%h_neglect_edge)
+      call PPM_reconstruction_block(nib, njb, iie, jje, do_ij, n0, n0_ij, n0, h0, u0, ppoly_r_E, 3, &
+                                    ppoly_r_coefs, CS%h_neglect, answer_date=CS%answer_date)
+      !$omp target exit data map(release: n0_ij)
+      iMethod = INTEGRATION_PPM ; local_degree = 2
     case default
       call MOM_error( FATAL, 'MOM_remapping, build_reconstructions_block: '//&
-           'only the PCM, PLM and PPM_H4 schemes are supported.' )
+           'only the PCM, PLM, PPM_H4 and PPM_IH4 schemes are supported.' )
   end select
 
   ! As in build_reconstructions_1d, the coefficients that a lower order scheme does not set are zero.
@@ -4047,6 +4058,15 @@ logical function remapping_unit_tests(verbose, num_comp_samp)
   call test_remap_block(test, 'PPM_H4', 9, 6, ntests, h_neglect, .false., .false., .false., .true., .false.)
   call test_remap_block(test, 'PPM_H4', 6, 9, ntests, h_neglect, .false., .false., .true., .false., .false.)
   call test_remap_block(test, 'PPM_H4', 4, 7, ntests, h_neglect, .true., .false., .true., .true., .false.)
+  call test_recon_block(test, 'PPM_IH4', 9, ntests, h_neglect, .false.)
+  call test_recon_block(test, 'PPM_IH4', 9, ntests, h_neglect, .true.)
+  call test_recon_block(test, 'PPM_IH4', 5, ntests, h_neglect, .false.)
+  call test_recon_block(test, 'PPM_IH4', 4, ntests, h_neglect, .false.)
+  call test_remap_block(test, 'PPM_IH4', 9, 9, ntests, h_neglect, .false., .true., .false., .true., .true.)
+  call test_remap_block(test, 'PPM_IH4', 9, 9, ntests, h_neglect, .true., .true., .false., .true., .false.)
+  call test_remap_block(test, 'PPM_IH4', 9, 6, ntests, h_neglect, .false., .false., .false., .true., .false.)
+  call test_remap_block(test, 'PPM_IH4', 6, 9, ntests, h_neglect, .false., .false., .true., .false., .false.)
+  call test_remap_block(test, 'PPM_IH4', 5, 7, ntests, h_neglect, .true., .false., .true., .true., .true.)
   call test_interp_block(test, 9, 9, ntests, .true.)
   call test_interp_block(test, 9, 6, ntests, .false.)
   call test_interp_block(test, 6, 9, ntests, .false.)
