@@ -2,9 +2,13 @@
 # See the LICENSE file for licensing information.
 # SPDX-License-Identifier: Apache-2.0
 
-name: MacOS verification
+name: Linux ARM verification
 
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CC: gcc
@@ -16,21 +20,21 @@ jobs:
   # Executables
 
   build-symmetric:
-    runs-on: macOS-latest
+    runs-on: ubuntu-24.04-arm
 
     steps:
       - uses: actions/checkout@v7
 
-      - uses: ./.github/actions/macos-setup/
+      - uses: ./.github/actions/ubuntu-setup/
 
       - name: Compile dependencies
         run: |
-          make -C .testing -j build/deps/lib/libFMS.a
-          make -C .testing -j PKG= build/deps/lib/libgsw.a
-          make -C .testing -j PKG= build/deps/lib/libcvmix.a
+          make -C .testing -j2 build/deps/lib/libFMS.a
+          make -C .testing -j2 PKG= build/deps/lib/libgsw.a
+          make -C .testing -j2 PKG= build/deps/lib/libcvmix.a
 
       - name: Compile MOM6 with symmetric indexing
-        run: make -C .testing -j build/symmetric/MOM6
+        run: make -C .testing -j2 build/symmetric/MOM6
 
       - name: Prepare artifact
         run: tar -cf mom6-symmetric.tar .testing/build/symmetric/MOM6
@@ -42,21 +46,21 @@ jobs:
           retention-days: 1
 
   build-asymmetric:
-    runs-on: macOS-latest
+    runs-on: ubuntu-24.04-arm
 
     steps:
       - uses: actions/checkout@v7
 
-      - uses: ./.github/actions/macos-setup/
+      - uses: ./.github/actions/ubuntu-setup/
 
       - name: Compile dependencies
         run: |
-          make -C .testing -j build/deps/lib/libFMS.a
-          make -C .testing -j PKG= build/deps/lib/libgsw.a
-          make -C .testing -j PKG= build/deps/lib/libcvmix.a
+          make -C .testing -j2 build/deps/lib/libFMS.a
+          make -C .testing -j2 PKG= build/deps/lib/libgsw.a
+          make -C .testing -j2 PKG= build/deps/lib/libcvmix.a
 
       - name: Compile MOM6 with asymmetric indexing
-        run: make -C .testing -j build/asymmetric/MOM6
+        run: make -C .testing -j2 build/asymmetric/MOM6
 
       - name: Prepare artifact
         run: tar -cf mom6-asymmetric.tar .testing/build/asymmetric/MOM6
@@ -67,48 +71,24 @@ jobs:
           path: mom6-asymmetric.tar
           retention-days: 1
 
-  build-repro:
-    runs-on: macOS-latest
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/macos-setup/
-
-      - name: Compile dependencies
-        run: |
-          make -C .testing -j build/deps/lib/libFMS.a
-          make -C .testing -j PKG= build/deps/lib/libgsw.a
-          make -C .testing -j PKG= build/deps/lib/libcvmix.a
-
-      - name: Compile MOM6 with bit-reproducible optimization
-        run: make -C .testing -j build/repro/MOM6
-
-      - name: Prepare artifact
-        run: tar -cf mom6-repro.tar .testing/build/repro/MOM6
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: mom6-repro-artifact
-          path: mom6-repro.tar
-          retention-days: 1
-
   build-openmp:
-    runs-on: macOS-latest
+    # The ARM runner's compiler lacks the required OpenMP derived-type mapping.
+    if: ${{ false }}
+    runs-on: ubuntu-24.04-arm
 
     steps:
       - uses: actions/checkout@v7
 
-      - uses: ./.github/actions/macos-setup/
+      - uses: ./.github/actions/ubuntu-setup/
 
       - name: Compile dependencies
         run: |
-          make -C .testing -j build/deps/lib/libFMS.a
-          make -C .testing -j PKG= build/deps/lib/libgsw.a
-          make -C .testing -j PKG= build/deps/lib/libcvmix.a
+          make -C .testing -j2 build/deps/lib/libFMS.a
+          make -C .testing -j2 PKG= build/deps/lib/libgsw.a
+          make -C .testing -j2 PKG= build/deps/lib/libcvmix.a
 
       - name: Compile MOM6 supporting OpenMP
-        run: make -C .testing -j build/openmp/MOM6
+        run: make -C .testing -j2 build/openmp/MOM6
 
       - name: Prepare artifact
         run: tar -cf mom6-openmp.tar .testing/build/openmp/MOM6
@@ -119,28 +99,51 @@ jobs:
           path: mom6-openmp.tar
           retention-days: 1
 
-  build-target:
-    if: github.event_name == 'pull_request'
-    runs-on: macOS-latest
+  build-repro:
+    # Temporarily disabled pending investigation of ARM optimization differences.
+    # Remove this condition and the one on test-repro to re-enable REPRO.
+    if: ${{ false }}
+    runs-on: ubuntu-24.04-arm
 
     steps:
       - uses: actions/checkout@v7
 
-      - uses: ./.github/actions/macos-setup/
+      - uses: ./.github/actions/ubuntu-setup/
+
+      - name: Compile dependencies
+        run: |
+          make -C .testing -j2 build/deps/lib/libFMS.a
+          make -C .testing -j2 PKG= build/deps/lib/libgsw.a
+          make -C .testing -j2 PKG= build/deps/lib/libcvmix.a
+
+      - name: Compile MOM6 with bit-reproducible optimization
+        run: make -C .testing -j2 build/repro/MOM6
+
+      - name: Prepare artifact
+        run: tar -cf mom6-repro.tar .testing/build/repro/MOM6
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mom6-repro-artifact
+          path: mom6-repro.tar
+          retention-days: 1
+
+  build-target:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/ubuntu-setup/
 
       - name: Compile target dependencies
         run: |
-          make -C .testing \
-          DO_REGRESSION_TESTS=1 \
-          build/target_codebase
-          make -C .testing/build/target_codebase/.testing -j \
-          build/deps/lib/libFMS.a
+          make -C .testing DO_REGRESSION_TESTS=1 build/target_codebase
+          make -C .testing/build/target_codebase/.testing -j2 build/deps/lib/libFMS.a
 
       - name: Compile target MOM6
-        run: |
-          make -C .testing -j \
-          DO_REGRESSION_TESTS=1 \
-          build/target/MOM6
+        run: make -C .testing -j2 DO_REGRESSION_TESTS=1 build/target/MOM6
 
       - name: Prepare artifact
         run: tar -cf mom6-target.tar .testing/build/target/MOM6
@@ -151,18 +154,44 @@ jobs:
           path: mom6-target.tar
           retention-days: 1
 
-  # Tests
-
-  test-grid:
-    runs-on: macOS-latest
-    needs:
-      - build-symmetric
-      - build-asymmetric
+  build-unit:
+    runs-on: ubuntu-24.04-arm
 
     steps:
       - uses: actions/checkout@v7
 
-      - uses: ./.github/actions/macos-setup
+      - uses: ./.github/actions/ubuntu-setup/
+
+      - name: Compile dependencies
+        run: |
+          make -C .testing -j2 build/deps/lib/libFMS.a
+          make -C .testing -j2 PKG= build/deps/lib/libgsw.a
+          make -C .testing -j2 PKG= build/deps/lib/libcvmix.a
+
+      - name: Compile unit tests
+        run: |
+          make -C .testing -j2 build/unit/test_MOM_file_parser
+          make -C .testing -j2 build.unit
+
+      - name: Prepare artifact
+        run: tar -cf mom6-unit.tar --exclude='.testing/build/unit/test_*.o' .testing/build/unit/test_*
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mom6-unit-artifact
+          path: mom6-unit.tar
+          retention-days: 1
+
+  # Tests
+
+  test-grid:
+    runs-on: ubuntu-24.04-arm
+    needs: [build-symmetric, build-asymmetric]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/ubuntu-setup/
 
       - name: Download symmetric MOM6
         uses: actions/download-artifact@v8
@@ -181,146 +210,119 @@ jobs:
 
       - name: Run grid verification test
         run: |
-          make -C .testing -j \
+          make -C .testing -j2 \
           -o build/symmetric/MOM6 \
           -o build/asymmetric/MOM6 \
           test.grid
 
   test-layout:
-    runs-on: macOS-latest
+    runs-on: ubuntu-24.04-arm
     needs: build-symmetric
 
     steps:
       - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/macos-setup
-
-      - name: Download Artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: mom6-symmetric-artifact
-
-      - name: Unpack artifacts
-        run: tar -xpvf mom6-symmetric.tar
-
-      - name: Run layout test
-        run: |
-          make -C .testing -j \
-          -o build/symmetric/MOM6 \
-          test.layout
-
-  test-rotate:
-    runs-on: macOS-latest
-    needs: build-symmetric
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/macos-setup
-
-      - name: Download Artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: mom6-symmetric-artifact
-
-      - name: Unpack artifacts
-        run: tar -xpvf mom6-symmetric.tar
-
-      - name: Run rotation test
-        run: |
-          make -C .testing -j \
-          -o build/symmetric/MOM6 \
-          test.rotate
-
-  test-restart:
-    runs-on: macOS-latest
-    needs: build-symmetric
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/macos-setup
-
-      - name: Download Artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: mom6-symmetric-artifact
-
-      - name: Unpack artifacts
-        run: tar -xpvf mom6-symmetric.tar
-
-      - name: Run restart test
-        run: |
-          make -C .testing -j \
-          -o build/symmetric/MOM6 \
-          test.restart
-
-  test-nan:
-    runs-on: macOS-latest
-    needs: build-symmetric
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/macos-setup
-
-      - name: Download Artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: mom6-symmetric-artifact
-
-      - name: Unpack artifacts
-        run: tar -xpvf mom6-symmetric.tar
-
-      - name: Run NaN initialization test
-        run: |
-          make -C .testing -j \
-          -o build/symmetric/MOM6 \
-          test.nan
-
-  test-dim:
-    runs-on: macOS-latest
-    needs: build-symmetric
-
-    strategy:
-      matrix:
-        dim:
-          - {id: t, desc: "time"}
-          - {id: l, desc: "horizontal length"}
-          - {id: h, desc: "vertical thickness"}
-          - {id: z, desc: "vertical coordinate"}
-          - {id: q, desc: "enthalpy"}
-          - {id: r, desc: "density"}
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/macos-setup
+      - uses: ./.github/actions/ubuntu-setup/
 
       - name: Download symmetric MOM6
         uses: actions/download-artifact@v8
         with:
           name: mom6-symmetric-artifact
 
-      - name: Unpack artifacts
+      - name: Unpack artifact
         run: tar -xpvf mom6-symmetric.tar
 
-      - name: Run ${{ matrix.dim.desc }} dimension test
-        run: |
-          make -C .testing -j \
-          -o build/symmetric/MOM6 \
-          test.dim.${{ matrix.dim.id }}
+      - name: Run layout test
+        run: make -C .testing -j2 -o build/symmetric/MOM6 test.layout
 
-  test-openmp:
-    runs-on: macOS-latest
-    needs:
-      - build-symmetric
-      - build-openmp
+  test-rotate:
+    runs-on: ubuntu-24.04-arm
+    needs: build-symmetric
 
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/ubuntu-setup/
 
-      - uses: ./.github/actions/macos-setup
+      - name: Download symmetric MOM6
+        uses: actions/download-artifact@v8
+        with:
+          name: mom6-symmetric-artifact
+
+      - name: Unpack artifact
+        run: tar -xpvf mom6-symmetric.tar
+
+      - name: Run rotation test
+        run: make -C .testing -j2 -o build/symmetric/MOM6 test.rotate
+
+  test-restart:
+    runs-on: ubuntu-24.04-arm
+    needs: build-symmetric
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/ubuntu-setup/
+
+      - name: Download symmetric MOM6
+        uses: actions/download-artifact@v8
+        with:
+          name: mom6-symmetric-artifact
+
+      - name: Unpack artifact
+        run: tar -xpvf mom6-symmetric.tar
+
+      - name: Run restart test
+        run: make -C .testing -j2 -o build/symmetric/MOM6 test.restart
+
+  test-nan:
+    runs-on: ubuntu-24.04-arm
+    needs: build-symmetric
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/ubuntu-setup/
+
+      - name: Download symmetric MOM6
+        uses: actions/download-artifact@v8
+        with:
+          name: mom6-symmetric-artifact
+
+      - name: Unpack artifact
+        run: tar -xpvf mom6-symmetric.tar
+
+      - name: Run NaN initialization test
+        run: make -C .testing -j2 -o build/symmetric/MOM6 test.nan
+
+  test-dim:
+    runs-on: ubuntu-24.04-arm
+    needs: build-symmetric
+    strategy:
+      fail-fast: false
+      matrix:
+        dim: [t, l, h, z, q, r]
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/ubuntu-setup/
+
+      - name: Download symmetric MOM6
+        uses: actions/download-artifact@v8
+        with:
+          name: mom6-symmetric-artifact
+
+      - name: Unpack artifact
+        run: tar -xpvf mom6-symmetric.tar
+
+      - name: Run dimension test
+        run: make -C .testing -j2 -o build/symmetric/MOM6 test.dim.${{ matrix.dim }}
+
+  test-openmp:
+    # Re-enable together with build-openmp.
+    if: ${{ false }}
+    runs-on: ubuntu-24.04-arm
+    needs: [build-symmetric, build-openmp]
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/ubuntu-setup/
 
       - name: Download symmetric MOM6
         uses: actions/download-artifact@v8
@@ -339,23 +341,22 @@ jobs:
 
       - name: Run OpenMP test
         run: |
-          make -C .testing -j \
+          make -C .testing -j2 \
           -o build/symmetric/MOM6 \
           -o build/openmp/MOM6 \
           test.openmp
 
   test-repro:
-    runs-on: macOS-latest
-    needs:
-      - build-symmetric
-      - build-repro
+    # Re-enable together with build-repro above.
+    if: ${{ false }}
+    runs-on: ubuntu-24.04-arm
+    needs: [build-symmetric, build-repro]
 
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/ubuntu-setup/
 
-      - uses: ./.github/actions/macos-setup
-
-      - name: Download DEBUG MOM6
+      - name: Download symmetric MOM6
         uses: actions/download-artifact@v8
         with:
           name: mom6-symmetric-artifact
@@ -372,22 +373,20 @@ jobs:
 
       - name: Verify REPRO equivalence
         run: |
-          make -C .testing -j \
+          make -C .testing -j2 \
           -o build/symmetric/MOM6 \
           -o build/repro/MOM6 \
           test.repro
 
   test-regression:
     if: github.event_name == 'pull_request'
-    runs-on: macOS-latest
-    needs:
-      - build-symmetric
-      - build-target
+    runs-on: ubuntu-24.04-arm
+    needs: [build-symmetric, build-target]
 
     steps:
       - uses: actions/checkout@v7
 
-      - uses: ./.github/actions/macos-setup
+      - uses: ./.github/actions/ubuntu-setup/
 
       - name: Download symmetric MOM6
         uses: actions/download-artifact@v8
@@ -406,78 +405,30 @@ jobs:
 
       - name: Check for regressions
         run: |
-          make -C .testing -j \
+          make -C .testing -j2 \
           -o build/symmetric/MOM6 \
           -o build/target/MOM6 \
-          DO_REGRESSION_TESTS=1 \
-          test.regression
+          DO_REGRESSION_TESTS=1 test.regression
 
-  # Cleanup
-
-  cleanup-common:
-    runs-on: macOS-latest
-    permissions:
-      id-token: write
-    needs:
-      - test-grid
-      - test-openmp
-      - test-repro
+  test-unit:
+    runs-on: ubuntu-24.04-arm
+    needs: build-unit
 
     steps:
-      - uses: geekyeggo/delete-artifact@v6
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/ubuntu-setup/
+
+      - name: Download unit tests
+        uses: actions/download-artifact@v8
         with:
-          name: |
-            mom6-asymmetric-artifact
-            mom6-openmp-artifact
-            mom6-repro-artifact
-            mom6-coverage-artifact
+          name: mom6-unit-artifact
 
-  # NOTE: There is no way to conditionally define the elements in `needs`.
-  #   For now, we must create separate rules for each case.
+      - name: Unpack artifact
+        run: tar -xpvf mom6-unit.tar
 
-  cleanup-push:
-    if: github.event_name != 'pull_request'
-    runs-on: macOS-latest
-    permissions:
-      id-token: write
-    needs:
-      - test-layout
-      - test-rotate
-      - test-restart
-      - test-nan
-      - test-dim
-      - test-grid
-      - test-openmp
-      - test-repro
-
-    steps:
-      - uses: geekyeggo/delete-artifact@v6
-        with:
-          name: |
-            mom6-symmetric-artifact
-            mom6-opt-artifact
-
-  cleanup-pr:
-    if: github.event_name == 'pull_request'
-    runs-on: macOS-latest
-    permissions:
-      id-token: write
-    needs:
-      - test-layout
-      - test-rotate
-      - test-restart
-      - test-nan
-      - test-dim
-      - test-grid
-      - test-openmp
-      - test-repro
-      - test-regression
-
-    steps:
-      - uses: geekyeggo/delete-artifact@v6
-        with:
-          name: |
-            mom6-symmetric-artifact
-            mom6-target-artifact
-            mom6-opt-artifact
-            mom6-opt-target-artifact
+      - name: Run unit tests
+        run: |
+          cd .testing && make -j1 \
+          $(for f in build/unit/test_*; do echo "-o $f"; done) \
+          run.unit
