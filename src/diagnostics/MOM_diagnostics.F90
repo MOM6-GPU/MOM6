@@ -331,13 +331,11 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
 
   if ((CS%id_e > 0) .or. (CS%id_e_D > 0)) then
     ! Find the interface heights, relative a reference height or to the bottom [Z ~> m]
-    do concurrent (j=js:je, i=is:ie)
-      eta(i,j,nz+1) = -(G%bathyT(i,j) + G%Z_ref)
-    enddo
-    do concurrent (j=js:je, i=is:ie)
-      do k=nz,1,-1
+    do concurrent (j=js:je)
+      do concurrent (i=is:ie) ; eta(i,j,nz+1) = -(G%bathyT(i,j) + G%Z_ref) ; enddo
+      do k=nz,1,-1 ; do concurrent (i=is:ie)
         eta(i,j,K) = eta(i,j,K+1) + dz_lay(i,j,K)
-      enddo
+      enddo ; enddo
     enddo
     !$omp target update from(eta) if (CS%id_e > 0)
     if (CS%id_e > 0) call post_data(CS%id_e, eta, CS%diag)
