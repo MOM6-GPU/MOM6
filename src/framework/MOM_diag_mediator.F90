@@ -24,7 +24,7 @@ use MOM_diag_remap,       only : vertically_reintegrate_diag_field, vertically_i
 use MOM_diag_remap,       only : horizontally_average_diag_field, diag_remap_get_axes_info
 use MOM_diag_remap,       only : diag_remap_configure_axes, diag_remap_axes_configured
 use MOM_diag_remap,       only : diag_remap_diag_registration_closed, diag_remap_set_active
-use MOM_diag_remap,       only : diag_remap_uses_blocks
+use MOM_diag_remap,       only : diag_remap_uses_blocks, diag_remap_fields_use_blocks
 use MOM_EOS,              only : EOS_type
 use MOM_error_handler,    only : MOM_error, FATAL, WARNING, is_root_pe, assert, callTree_showQuery
 use MOM_error_handler,    only : callTree_enter, callTree_leave, callTree_waypoint
@@ -1713,12 +1713,16 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
 
   dev = .false. ; if (present(on_device)) dev = on_device
   if (dev) then
-    ! Remapped variants and variants that are processed on the host need the host copy of the data.
+    ! Interpolated variants, remapped variants that are not done in blocks and variants that are processed
+    ! on the host need the host copy of the data.
     need_host = diag_cs%diag_as_chksum
     diag => diag_cs%diags(diag_field_id)
     do while (associated(diag))
-      if (diag%axes%needs_remapping .or. diag%axes%needs_interpolating .or. &
-          (diag%v_extensive .and. .not.diag%axes%is_native)) need_host = .true.
+      if (diag%axes%needs_interpolating) need_host = .true.
+      if (diag%axes%needs_remapping .or. (diag%v_extensive .and. .not.diag%axes%is_native)) then
+        if (.not.diag_remap_fields_use_blocks(diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number))) &
+          need_host = .true.
+      endif
       if (host_only_variant(diag, is_static, diag_cs)) need_host = .true.
       diag => diag%next
     enddo
@@ -1754,12 +1758,14 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
         call vertically_reintegrate_diag_field(                                    &
                 diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number), diag_cs%G, &
                 diag_cs%dz_begin, diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number)%h_extensive, &
-                diag_cs%OBC_u, diag_cs%OBC_v, staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field)
+                diag_cs%OBC_u, diag_cs%OBC_v, staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field, &
+                on_device=dev)
       else
         call vertically_reintegrate_diag_field(                                    &
                 diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number), diag_cs%G, &
                 diag_cs%h_begin, diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number)%h_extensive, &
-                diag_cs%OBC_u, diag_cs%OBC_v, staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field)
+                diag_cs%OBC_u, diag_cs%OBC_v, staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field, &
+                on_device=dev)
       endif
       if (id_clock_diag_remap>0) call cpu_clock_end(id_clock_diag_remap)
       if (associated(diag%axes%mask3d)) then
@@ -1784,11 +1790,11 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
       if (diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number)%Z_based_coord) then
         call diag_remap_do_remap(diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number), &
                 diag_cs%G, diag_cs%GV, diag_cs%US, dz_diag, diag_cs%OBC_u, diag_cs%OBC_v, &
-                staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field)
+                staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field, on_device=dev)
       else
         call diag_remap_do_remap(diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number), &
                 diag_cs%G, diag_cs%GV, diag_cs%US, h_diag, diag_cs%OBC_u, diag_cs%OBC_v, &
-                staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field)
+                staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field, on_device=dev)
       endif
       if (id_clock_diag_remap>0) call cpu_clock_end(id_clock_diag_remap)
       if (associated(diag%axes%mask3d)) then
