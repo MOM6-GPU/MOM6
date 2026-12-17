@@ -1681,6 +1681,7 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
   type(diag_type), pointer :: diag => null()
   logical :: dev        ! True if the data are posted from the device
   logical :: need_host  ! True if a variant of this diagnostic needs the data on the host
+  logical :: dev_post   ! True if a remapped variant is remapped and sent to the diag manager on the device
   real, dimension(:,:,:), allocatable :: remapped_field !< The vertically remapped diagnostic [A ~> a]
   logical :: staggered_in_x, staggered_in_y, dz_diag_needed, dz_begin_needed
   real, dimension(:,:,:), pointer :: h_diag => NULL() !< A pointer to the thickness to use for vertically
@@ -1759,7 +1760,9 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
       endif
 
       if (id_clock_diag_remap>0) call cpu_clock_begin(id_clock_diag_remap)
+      dev_post = remap_post_on_device(diag, is_static, diag_cs, dev)
       allocate(remapped_field(size(field,1), size(field,2), diag%axes%nz))
+      !$omp target enter data map(alloc: remapped_field) if(dev_post)
       if (diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number)%Z_based_coord) then
         call vertically_reintegrate_diag_field(                                    &
                 diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number), diag_cs%G, &
@@ -1778,11 +1781,12 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
         ! Since 3d masks do not vary in the vertical, just use as much as is
         ! needed.
         call post_data_3d_low(diag, remapped_field, diag_cs, is_static, &
-                              mask=diag%axes%mask3d)
+                              mask=diag%axes%mask3d, on_device=dev_post)
       else
-        call post_data_3d_low(diag, remapped_field, diag_cs, is_static)
+        call post_data_3d_low(diag, remapped_field, diag_cs, is_static, on_device=dev_post)
       endif
       if (id_clock_diag_remap>0) call cpu_clock_begin(id_clock_diag_remap)
+      !$omp target exit data map(delete: remapped_field) if(dev_post)
       deallocate(remapped_field)
       if (id_clock_diag_remap>0) call cpu_clock_end(id_clock_diag_remap)
     elseif (diag%axes%needs_remapping) then
@@ -1792,7 +1796,9 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
       endif
 
       if (id_clock_diag_remap>0) call cpu_clock_begin(id_clock_diag_remap)
+      dev_post = remap_post_on_device(diag, is_static, diag_cs, dev)
       allocate(remapped_field(size(field,1), size(field,2), diag%axes%nz))
+      !$omp target enter data map(alloc: remapped_field) if(dev_post)
       if (diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number)%Z_based_coord) then
         call diag_remap_do_remap(diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number), &
                 diag_cs%G, diag_cs%GV, diag_cs%US, dz_diag, diag_cs%OBC_u, diag_cs%OBC_v, &
@@ -1807,11 +1813,12 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
         ! Since 3d masks do not vary in the vertical, just use as much as is
         ! needed.
         call post_data_3d_low(diag, remapped_field, diag_cs, is_static, &
-                              mask=diag%axes%mask3d)
+                              mask=diag%axes%mask3d, on_device=dev_post)
       else
-        call post_data_3d_low(diag, remapped_field, diag_cs, is_static)
+        call post_data_3d_low(diag, remapped_field, diag_cs, is_static, on_device=dev_post)
       endif
       if (id_clock_diag_remap>0) call cpu_clock_begin(id_clock_diag_remap)
+      !$omp target exit data map(delete: remapped_field) if(dev_post)
       deallocate(remapped_field)
       if (id_clock_diag_remap>0) call cpu_clock_end(id_clock_diag_remap)
     elseif (diag%axes%needs_interpolating) then
@@ -1853,6 +1860,20 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
     call callTree_leave("post_data_3d("//trim(diag_cs%diags(diag_field_id)%debug_str)//")")
 
 end subroutine post_data_3d
+
+!> Returns true if a remapped or reintegrated variant of a field that is posted from the device
+!! is remapped in blocks and sent to the diag manager from the device.
+logical function remap_post_on_device(diag, is_static, diag_cs, on_device)
+  type(diag_type),   intent(in) :: diag      !< A structure describing the diagnostic variant
+  logical, optional, intent(in) :: is_static !< If true, this is a static field that is always offered.
+  type(diag_ctrl),   intent(in) :: diag_cs   !< Structure used to regulate diagnostic output
+  logical,           intent(in) :: on_device !< If true, the field is posted from the device
+
+  remap_post_on_device = .false.
+  if (.not.on_device) return
+  if (.not.diag_remap_fields_use_blocks(diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number))) return
+  remap_post_on_device = .not.host_only_variant(diag, is_static, diag_cs) .and. .not.diag_cs%diag_as_chksum
+end function remap_post_on_device
 
 !> Make a real 3-d array diagnostic available for averaging or output
 !! using a diag_type instead of an integer id.
