@@ -91,7 +91,7 @@ public initialize_remapping, end_remapping, remapping_set_param, extract_member_
 public remapping_unit_tests, build_reconstructions_1d, average_value_ppoly
 public interpolate_column, reintegrate_column, dzFromH1H2
 public remapping_block_supported, remapping_core_h_block, intersect_src_tgt_grids_block
-public interpolate_column_block
+public interpolate_column_block, reintegrate_column_block
 
 ! The following are private parameter constants
 integer, parameter  :: REMAPPING_PCM        = 0 !< O(h^1) remapping scheme
@@ -2177,6 +2177,91 @@ subroutine reintegrate_column(nsrc, h_src, uh_src, ndest, h_dest, uh_dest)
 
 end subroutine reintegrate_column
 
+!> Conservatively calculate integrated data, uh_dest, on grid h_dest, from layer-integrated data, uh_src, on grid
+!! h_src, for a block of columns with the cells in the last array index, as reintegrate_column does.  Each
+!! column is reintegrated by one iteration, with the column code's state in local scalars.
+subroutine reintegrate_column_block(nib, njb, iie, jje, do_ij, nsrc, h_src, uh_src, ndest, h_dest, uh_dest)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)    :: do_ij(nib,njb)          !< True for the columns to work on
+  integer, intent(in)    :: nsrc                    !< Number of source cells
+  real,    intent(in)    :: h_src(nib,njb,nsrc)     !< Thickness of source cells [H]
+  real,    intent(in)    :: uh_src(nib,njb,nsrc)    !< Values at source cell interfaces [A H]
+  integer, intent(in)    :: ndest                   !< Number of destination cells
+  real,    intent(in)    :: h_dest(nib,njb,ndest)   !< Thickness of destination cells [H]
+  real,    intent(inout) :: uh_dest(nib,njb,ndest)  !< Interpolated value at destination cell interfaces [A H]
+
+  ! Local variables
+  real :: h_src_rem, h_dest_rem, dh ! Incremental thicknesses [H]
+  real :: uh_src_rem, duh  ! Incremental amounts of stuff [A H]
+  integer :: k_src, k_dest ! Index of cell in src and dest columns
+  logical :: src_ran_out
+  integer :: ii, jj, k
+
+  do concurrent (k=1:ndest, jj=1:jje, ii=1:iie, do_ij(ii,jj))
+    uh_dest(ii,jj,k) = 0.0
+  enddo
+
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) &
+      DO_LOCALITY(local(h_src_rem, h_dest_rem, dh, uh_src_rem, duh, k_src, k_dest, src_ran_out))
+    k_src = 0
+    k_dest = 0
+    h_dest_rem = 0.
+    h_src_rem = 0.
+    uh_src_rem = 0.
+    src_ran_out = .false.
+
+    do while(.true.)
+      if (h_src_rem==0. .and. k_src<nsrc) then
+        ! Supply is empty so move to the next source cell
+        k_src = k_src + 1
+        h_src_rem = h_src(ii,jj,k_src)
+        uh_src_rem = uh_src(ii,jj,k_src)
+        if (h_src_rem==0.) cycle
+      endif
+      if (h_dest_rem==0. .and. k_dest<ndest) then
+        ! Sink has no capacity so move to the next destination cell
+        k_dest = k_dest + 1
+        h_dest_rem = h_dest(ii,jj,k_dest)
+        uh_dest(ii,jj,k_dest) = 0.
+        if (h_dest_rem==0.) cycle
+      endif
+      if (k_src==nsrc .and. h_src_rem==0.) then
+        if (src_ran_out) exit ! This is the second time implying there is no more src
+        src_ran_out = .true.
+        cycle
+      endif
+      duh = 0.
+      if (h_src_rem<h_dest_rem) then
+        ! The source cell is fully within the destination cell
+        dh = h_src_rem
+        if (dh>0.) duh = uh_src_rem
+        h_src_rem = 0.
+        uh_src_rem = 0.
+        h_dest_rem = max(0., h_dest_rem - dh)
+      elseif (h_src_rem>h_dest_rem) then
+        ! Only part of the source cell can be used up
+        dh = h_dest_rem
+        duh = (dh / h_src_rem) * uh_src_rem
+        h_src_rem = max(0., h_src_rem - dh)
+        uh_src_rem = uh_src_rem - duh
+        h_dest_rem = 0.
+      else ! h_src_rem==h_dest_rem
+        ! The source cell exactly fits the destination cell
+        duh = uh_src_rem
+        h_src_rem = 0.
+        uh_src_rem = 0.
+        h_dest_rem = 0.
+      endif
+      uh_dest(ii,jj,k_dest) = uh_dest(ii,jj,k_dest) + duh
+      if (k_dest==ndest .and. (k_src==nsrc .or. h_dest_rem==0.)) exit
+    enddo
+  enddo
+
+end subroutine reintegrate_column_block
+
 !> Returns the average value of a reconstruction within a single source cell, i0,
 !! between the non-dimensional positions xa and xb (xa<=xb) with dimensional
 !! separation dh.
@@ -2980,6 +3065,59 @@ subroutine test_interp_block(test, nsrc, ndest, niter, same_total)
   call test%test(error, trim(label))
 
 end subroutine test_interp_block
+
+!> Test that reintegrate_column_block agrees bitwise with reintegrate_column on random columns
+subroutine test_reintegrate_block(test, nsrc, ndest, niter, same_total, same_cells)
+  type(testing), intent(inout) :: test   !< Unit testing convenience functions
+  integer,       intent(in)    :: nsrc   !< Number of source cells
+  integer,       intent(in)    :: ndest  !< Number of destination cells
+  integer,       intent(in)    :: niter  !< Number of randomized blocks to try
+  logical,       intent(in)    :: same_total !< If true, the source and destination columns have the
+                                         !! same total thickness, up to roundoff
+  logical,       intent(in)    :: same_cells !< If true, the odd columns have the same source and destination
+                                         !! cells, which needs nsrc = ndest
+  ! Local
+  integer, parameter :: nib = 5, njb = 3 ! Block array sizes; the last i column is not used
+  real :: h_src(nib,njb,nsrc), h_dest(nib,njb,ndest) ! Source and destination thicknesses [H]
+  real :: uh_src(nib,njb,nsrc)   ! Source cell integrals [A H]
+  real :: uh_dest(nib,njb,ndest) ! Block reintegrated values [A H]
+  real :: uh1(ndest)         ! Column reintegrated values [A H]
+  real :: rnd2(nib,njb)      ! Random numbers [nondim]
+  real :: tot0, tot1         ! Column total thicknesses [H]
+  logical :: do_ij(nib,njb)  ! Columns to work on
+  logical :: error           ! Indicates a difference
+  integer :: iter, ii, jj, k
+  character(len=96) :: label ! Generated label
+
+  error = .false.
+  do iter = 1, niter
+    call random_number(h_src) ; h_src(:,:,:) = max(0., h_src(:,:,:) - 0.1) ! About 10% vanished cells
+    call random_number(h_dest) ; h_dest(:,:,:) = max(0., h_dest(:,:,:) - 0.1)
+    if (same_total) then
+      do jj=1,njb ; do ii=1,nib
+        tot0 = 0. ; do k=1,nsrc ; tot0 = tot0 + h_src(ii,jj,k) ; enddo
+        tot1 = 0. ; do k=1,ndest ; tot1 = tot1 + h_dest(ii,jj,k) ; enddo
+        if (tot1 > 0.) then ; do k=1,ndest ; h_dest(ii,jj,k) = h_dest(ii,jj,k) * (tot0 / tot1) ; enddo ; endif
+      enddo ; enddo
+    endif
+    if (same_cells) then
+      do jj=1,njb ; do ii=1,nib,2 ; do k=1,ndest ; h_dest(ii,jj,k) = h_src(ii,jj,k) ; enddo ; enddo ; enddo
+    endif
+    call random_number(uh_src) ; uh_src(:,:,:) = uh_src(:,:,:) - 0.5
+    call random_number(rnd2) ; do_ij(:,:) = (rnd2(:,:) > 0.1)
+
+    call reintegrate_column_block(nib, njb, nib-1, njb, do_ij, nsrc, h_src, uh_src, ndest, h_dest, uh_dest)
+    do jj=1,njb ; do ii=1,nib-1 ; if (do_ij(ii,jj)) then
+      call reintegrate_column(nsrc, h_src(ii,jj,:), uh_src(ii,jj,:), ndest, h_dest(ii,jj,:), uh1)
+      if (any(uh_dest(ii,jj,:) /= uh1(:))) error = .true.
+    endif ; enddo ; enddo
+  enddo
+
+  write(label, '(a,2(i0,a),l1,a,l1)') 'reintegrate_column_block, nsrc=', nsrc, ', ndest=', ndest, &
+      ', same_total=', same_total, ', same_cells=', same_cells
+  call test%test(error, trim(label))
+
+end subroutine test_reintegrate_block
 
 !> Test that remapping a uniform field remains uniform
 subroutine test_preserve_uniform(test, scheme, n0, niter, h_neglect)
@@ -4070,6 +4208,10 @@ logical function remapping_unit_tests(verbose, num_comp_samp)
   call test_interp_block(test, 9, 9, ntests, .true.)
   call test_interp_block(test, 9, 6, ntests, .false.)
   call test_interp_block(test, 6, 9, ntests, .false.)
+  call test_reintegrate_block(test, 9, 9, ntests, .true., .true.)
+  call test_reintegrate_block(test, 9, 6, ntests, .true., .false.)
+  call test_reintegrate_block(test, 9, 6, ntests, .false., .false.)
+  call test_reintegrate_block(test, 6, 9, ntests, .false., .false.)
 
   remapping_unit_tests = test%summarize('remapping_unit_tests')
 
