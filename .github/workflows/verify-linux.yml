@@ -18,7 +18,7 @@ jobs:
   # Documentation
 
   check-style-and-docstrings:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
     - uses: actions/checkout@v7
@@ -52,7 +52,7 @@ jobs:
   # Executables
 
   build-symmetric:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -78,7 +78,7 @@ jobs:
           retention-days: 1
 
   build-asymmetric:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -107,7 +107,7 @@ jobs:
     # Temporarily disabled pending investigation of GCC 15 optimization differences on Ubuntu 26 x86.
     # Re-enable together with test-repro.
     if: ${{ false }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -133,7 +133,7 @@ jobs:
           retention-days: 1
 
   build-openmp:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -160,7 +160,7 @@ jobs:
 
   build-target:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -191,7 +191,7 @@ jobs:
           retention-days: 1
 
   build-opt:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -225,7 +225,7 @@ jobs:
 
   build-opt-target:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -266,7 +266,7 @@ jobs:
           retention-days: 1
 
   build-coverage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -303,7 +303,7 @@ jobs:
           retention-days: 1
 
   build-coupled-api:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -322,7 +322,7 @@ jobs:
   # Tests
 
   test-grid:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - build-symmetric
       - build-asymmetric
@@ -355,7 +355,7 @@ jobs:
           test.grid
 
   test-layout:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-symmetric
 
     steps:
@@ -378,7 +378,7 @@ jobs:
           test.layout
 
   test-rotate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-symmetric
 
     steps:
@@ -401,7 +401,7 @@ jobs:
           test.rotate
 
   test-restart:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-symmetric
 
     steps:
@@ -424,7 +424,7 @@ jobs:
           test.restart
 
   test-nan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-symmetric
 
     steps:
@@ -447,7 +447,7 @@ jobs:
           test.nan
 
   test-dim:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-symmetric
 
     strategy:
@@ -480,7 +480,7 @@ jobs:
           test.dim.${{ matrix.dim.id }}
 
   test-openmp:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - build-symmetric
       - build-openmp
@@ -518,7 +518,7 @@ jobs:
   test-repro:
     # Re-enable together with build-repro.
     if: ${{ false }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - build-symmetric
       - build-repro
@@ -552,7 +552,7 @@ jobs:
 
   test-regression:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - build-symmetric
       - build-target
@@ -586,7 +586,7 @@ jobs:
           test.regression
 
   run-coverage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-coverage
 
     steps:
@@ -627,7 +627,7 @@ jobs:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   gpu-port-report:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-coverage
     # Read-only: this job checks out and runs a PR's (possibly untrusted, fork-authored)
     # code, so it must never hold write access. Posting the PR comment itself happens in
@@ -911,7 +911,7 @@ jobs:
   # These are most likely nonsense on a GitHub node, but someday it could work.
   run-timings:
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - build-opt
 
@@ -940,7 +940,7 @@ jobs:
   # These are most likely nonsense on a GitHub node, but someday it could work.
   compare-timings:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - build-opt
       - build-opt-target
