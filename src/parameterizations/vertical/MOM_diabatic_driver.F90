@@ -1134,10 +1134,8 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
       ent_t(i,j,K) = ent_s(i,j,K)
     enddo
     if (CS%tracer_tridiag) then
-      !$omp target update from(h, ent_t, ent_s, tv%T, tv%S)
       call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV)
       call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV)
-      !$omp target update to(tv%T, tv%S)
     else
       call triDiagTS_Eulerian(G, GV, CS%diabatic_aux_CSp, is, ie, js, je, h, ent_s, tv%T, tv%S)
     endif
@@ -1899,8 +1897,13 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
                                              "Kd_salt (diabatic_ALE)")
 
     ! Changes T and S via the tridiagonal solver; no change to h
+    !$omp target update to(h)
+    !$omp target enter data map(to: ent_t, ent_s, tv, tv%T, tv%S)
     call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV)
     call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV)
+    !$omp target exit data map(from: tv%T, tv%S)
+    !$omp target exit data map(release: tv)
+    !$omp target exit data map(delete: ent_t, ent_s)
 
     ! In ALE-mode, layer thicknesses do not change. Therefore, we can use h below
     if (CS%diabatic_diff_tendency_diag) then
