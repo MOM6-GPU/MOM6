@@ -1105,6 +1105,9 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
   !$omp   if(CS%use_temperature .and. associated(fluxes%sw))
   !$omp target enter data map(to: fluxes%seaice_melt_heat) &
   !$omp   if(CS%use_temperature .and. associated(fluxes%seaice_melt_heat))
+  !$omp target enter data map(to: tv) if(CS%use_temperature)
+  !$omp target enter data map(to: tv%TempxPmE) &
+  !$omp   if(CS%use_temperature .and. .not.associated(fluxes%heat_content_evap) .and. associated(tv%TempxPmE))
 
   do concurrent (j=jsd:jed, i=isd:ied)
     FW_in(i,j) = 0.0
@@ -1163,9 +1166,10 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
                         fluxes%heat_content_lrunoff_glc(i,j) + fluxes%heat_content_frunoff_glc(i,j))
       enddo ; enddo
     elseif (associated(tv%TempxPmE)) then
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie)
         heat_in(i,j) = heat_in(i,j) + (tv%C_p * G%areaT(i,j)) * tv%TempxPmE(i,j)
-      enddo ; enddo
+      enddo
+      !$omp target update from(heat_in)
     elseif (associated(fluxes%evap)) then
       do j=js,je ; do i=is,ie
         heat_in(i,j) = heat_in(i,j) + (tv%C_p * sfc_state%SST(i,j)) * FW_in(i,j)
@@ -1215,6 +1219,9 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
     CS%net_heat_in_EFP    = CS%net_heat_in_EFP    + heat_in_EFP
   endif
 
+  !$omp target exit data map(release: tv%TempxPmE) &
+  !$omp   if(CS%use_temperature .and. .not.associated(fluxes%heat_content_evap) .and. associated(tv%TempxPmE))
+  !$omp target exit data map(release: tv) if(CS%use_temperature)
   !$omp target exit data map(release: fluxes%seaice_melt_heat) &
   !$omp   if(CS%use_temperature .and. associated(fluxes%seaice_melt_heat))
   !$omp target exit data map(release: fluxes%sw, fluxes%lw, fluxes%latent, fluxes%sens) &
