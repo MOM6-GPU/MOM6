@@ -615,6 +615,8 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
           endif
         enddo ; enddo
       enddo
+      !$omp target update from(KT_extra, KS_extra) if (associated(dd%KT_extra) .or. associated(dd%KS_extra) .or. &
+      !$omp   associated(VBF%Kd_ddiff_T) .or. associated(VBF%Kd_ddiff_S))
       if (associated(dd%KT_extra)) then ; do K=1,nz+1 ; do jj=1,jje ; do ii=1,iie
         j = jsb+jj-1 ; i = isb+ii-1
         dd%KT_extra(i,j,K) = KT_extra(ii,jj,K)
@@ -1553,7 +1555,8 @@ end subroutine find_N2
 !! used in MOM4.1, and taken from the appendix of Danabasoglu et al. (2006), which updates
 !! what was in Large et al. (1994).  All the coefficients here should probably
 !! be made run-time variables rather than hard-coded constants.
-!! The caller must have Kd_T_dd and Kd_S_dd mapped on the device.
+!! In GPU builds Kd_T_dd and Kd_S_dd are set only on the device and their host copies are not
+!! written, so the caller must have them mapped on the device.
 !!
 !! \todo Find reference for NCAR tech note above.
 subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV, US, CS, Kd_T_dd, Kd_S_dd)
@@ -1589,9 +1592,7 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
     dRho_dS,  &    ! partial derivatives of density with respect to salinity [R S-1 ~> kg m-3 ppt-1]
     pres,     &    ! pressure at each interface [R L2 T-2 ~> Pa]
     Temp_int, &    ! temperature at interfaces [C ~> degC]
-    Salin_int, &   ! Salinity at interfaces [S ~> ppt]
-    alpha_dT_int, & ! density difference between layers due to temp diffs [R ~> kg m-3]
-    beta_dS_int    ! density difference between layers due to saln diffs [R ~> kg m-3]
+    Salin_int      ! Salinity at interfaces [S ~> ppt]
 
   real ::  alpha_dT ! density difference between layers due to temp diffs [R ~> kg m-3]
   real ::  beta_dS  ! density difference between layers due to saln diffs [R ~> kg m-3]
@@ -1607,9 +1608,10 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
   iie = ieb-isb+1 ; jje = jeb-jsb+1
 
   if (associated(tv%eqn_of_state)) then
-    !$omp target enter data map(alloc: dRho_dT, dRho_dS, pres, Temp_int, Salin_int, alpha_dT_int, beta_dS_int)
+    !$omp target enter data map(alloc: dRho_dT, dRho_dS, pres, Temp_int, Salin_int)
     do concurrent (jj=1:jje, ii=1:iie)
-      pres(ii,jj,1) = 0.0
+      pres(ii,jj,1) = 0.0 ; Kd_T_dd(ii,jj,1) = 0.0 ; Kd_S_dd(ii,jj,1) = 0.0
+      Kd_T_dd(ii,jj,nz+1) = 0.0 ; Kd_S_dd(ii,jj,nz+1) = 0.0
     enddo
     if (associated(tv%p_surf)) then
       do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i,j))
@@ -1633,22 +1635,15 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
     enddo
     call calculate_density_derivs(Temp_int, Salin_int, pres, dRho_dT, dRho_dS, &
                                   tv%eqn_of_state, EOSdom)
-    do concurrent (K=2:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i,j))
-      j = jsb+jj-1 ; i = isb+ii-1
-      alpha_dT_int(ii,jj,K) = -1.0*dRho_dT(ii,jj,K) * (T_f(i,j,k-1) - T_f(i,j,k))
-      beta_dS_int(ii,jj,K)  = dRho_dS(ii,jj,K) * (S_f(i,j,k-1) - S_f(i,j,k))
-    enddo
-    !$omp target update from(alpha_dT_int, beta_dS_int)
 
-    ! The diffusivities stay on the host for now: ifx 2025+ miscompiles calls in vectorized do concurrent loops.
-    do jj=1,jje ; do ii=1,iie
-      Kd_T_dd(ii,jj,1) = 0.0 ; Kd_S_dd(ii,jj,1) = 0.0
-      Kd_T_dd(ii,jj,nz+1) = 0.0 ; Kd_S_dd(ii,jj,nz+1) = 0.0
-    enddo ; enddo
-    do K=2,nz
-      do jj=1,jje ; do ii=1,iie
-        alpha_dT = alpha_dT_int(ii,jj,K)
-        beta_dS  = beta_dS_int(ii,jj,K)
+    ! If ifx 2025+ vectorizes this loop, it passes the last lane's argument to every exp_repro call.
+    ! NOVECTOR prevents that, but only on a do concurrent with one index, so ii has its own header.
+    do concurrent (K=2:nz, jj=1:jje)
+      !DIR$ NOVECTOR
+      do concurrent (ii=1:iie) DO_LOCALITY(local(i, j, alpha_dT, beta_dS, Rrho, diff_dd, Kd_dd, prandtl))
+        j = jsb+jj-1 ; i = isb+ii-1
+        alpha_dT = -1.0*dRho_dT(ii,jj,K) * (T_f(i,j,k-1) - T_f(i,j,k))
+        beta_dS  = dRho_dS(ii,jj,K) * (S_f(i,j,k-1) - S_f(i,j,k))
 
         if ((alpha_dT > beta_dS) .and. (beta_dS > 0.0)) then  ! salt finger case
           Rrho = min(alpha_dT / beta_dS, CS%Max_Rrho_salt_fingers)
@@ -1666,10 +1661,9 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
         else
           Kd_T_dd(ii,jj,K) = 0.0 ; Kd_S_dd(ii,jj,K) = 0.0
         endif
-      enddo ; enddo
+      enddo
     enddo
-    !$omp target update to(Kd_T_dd, Kd_S_dd)
-    !$omp target exit data map(delete: dRho_dT, dRho_dS, pres, Temp_int, Salin_int, alpha_dT_int, beta_dS_int)
+    !$omp target exit data map(delete: dRho_dT, dRho_dS, pres, Temp_int, Salin_int)
   endif
 
 end subroutine double_diffusion
