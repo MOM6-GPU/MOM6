@@ -1116,9 +1116,9 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
     !  have salt conserved with SIS2 ice. So for SIS2, we can run with
     !  BOUND_SALINITY=False in MOM.F90.
     if (associated(tv%S) .and. associated(tv%salt_deficit)) then
-      !$omp target update from(h, tv%S)
+      !$omp target enter data map(to: tv%salt_deficit)
       call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
-      !$omp target update to(tv%S)
+      !$omp target exit data map(from: tv%salt_deficit)
     endif
 
     if (CS%diabatic_diff_tendency_diag) then
@@ -1865,8 +1865,13 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     !  from this limitation, in which case we can let salinity=0 and still
     !  have salt conserved with SIS2 ice. So for SIS2, we can run with
     !  BOUND_SALINITY=False in MOM.F90.
-    if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+    if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+      !$omp target update to(h)
+      !$omp target enter data map(to: tv, tv%S, tv%salt_deficit)
       call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+      !$omp target exit data map(from: tv%S, tv%salt_deficit)
+      !$omp target exit data map(release: tv)
+    endif
 
     if (CS%diabatic_diff_tendency_diag) then
       do k=1,nz ; do j=js,je ; do i=is,ie
@@ -2310,8 +2315,12 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
       !  from this limitation, in which case we can let salinity=0 and still
       !  have salt conserved with SIS2 ice. So for SIS2, we can run with
       !  BOUND_SALINITY=False in MOM.F90.
-      if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+      if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+        !$omp target enter data map(to: tv, tv%S, tv%salt_deficit)
         call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+        !$omp target exit data map(from: tv%S, tv%salt_deficit)
+        !$omp target exit data map(release: tv)
+      endif
       call cpu_clock_end(id_clock_mixedlayer)
       if (CS%debug) then
         call MOM_state_chksum("After mixedlayer ", u, v, h, G, GV, US, haloshift=0)
@@ -2737,8 +2746,13 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
       !  from this limitation, in which case we can let salinity=0 and still
       !  have salt conserved with SIS2 ice. So for SIS2, we can run with
       !  BOUND_SALINITY=False in MOM.F90.
-      if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+      if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+        !$omp target update to(h)
+        !$omp target enter data map(to: tv, tv%S, tv%salt_deficit)
         call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+        !$omp target exit data map(from: tv%S, tv%salt_deficit)
+        !$omp target exit data map(release: tv)
+      endif
 
       call cpu_clock_end(id_clock_mixedlayer)
       if (showCallTree) call callTree_waypoint("done with 2nd bulkmixedlayer (diabatic)")
@@ -2762,8 +2776,13 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
       !  from this limitation, in which case we can let salinity=0 and still
       !  have salt conserved with SIS2 ice. So for SIS2, we can run with
       !  BOUND_SALINITY=False in MOM.F90.
-      if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+      if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+        !$omp target update to(h)
+        !$omp target enter data map(to: tv, tv%S, tv%salt_deficit)
         call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+        !$omp target exit data map(from: tv%S, tv%salt_deficit)
+        !$omp target exit data map(release: tv)
+      endif
 
       if (CS%diabatic_diff_tendency_diag) then
         do k=1,nz ; do j=js,je ; do i=is,ie
