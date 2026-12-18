@@ -1103,6 +1103,8 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
   !$omp target enter data map(to: fluxes%seaice_melt) if(associated(fluxes%seaice_melt))
   !$omp target enter data map(to: fluxes%sw, fluxes%lw, fluxes%latent, fluxes%sens) &
   !$omp   if(CS%use_temperature .and. associated(fluxes%sw))
+  !$omp target enter data map(to: fluxes%seaice_melt_heat) &
+  !$omp   if(CS%use_temperature .and. associated(fluxes%seaice_melt_heat))
 
   do concurrent (j=jsd:jed, i=isd:ied)
     FW_in(i,j) = 0.0
@@ -1134,12 +1136,12 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
       heat_in(i,j) = heat_in(i,j) + dt * G%areaT(i,j) * (fluxes%sw(i,j) + &
              (fluxes%lw(i,j) + (fluxes%latent(i,j) + fluxes%sens(i,j))))
     enddo ; endif
-    !$omp target update from(heat_in)
 
-    if (associated(fluxes%seaice_melt_heat)) then ; do j=js,je ; do i=is,ie
+    if (associated(fluxes%seaice_melt_heat)) then ; do concurrent (j=js:je, i=is:ie)
       heat_in(i,j) = heat_in(i,j) + dt * G%areaT(i,j) * &
                                     fluxes%seaice_melt_heat(i,j)
-    enddo ; enddo ; endif
+    enddo ; endif
+    !$omp target update from(heat_in)
 
     ! smg: new code
     ! include heat content from water transport across ocean surface
@@ -1213,6 +1215,8 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
     CS%net_heat_in_EFP    = CS%net_heat_in_EFP    + heat_in_EFP
   endif
 
+  !$omp target exit data map(release: fluxes%seaice_melt_heat) &
+  !$omp   if(CS%use_temperature .and. associated(fluxes%seaice_melt_heat))
   !$omp target exit data map(release: fluxes%sw, fluxes%lw, fluxes%latent, fluxes%sens) &
   !$omp   if(CS%use_temperature .and. associated(fluxes%sw))
   !$omp target exit data map(release: fluxes%seaice_melt) if(associated(fluxes%seaice_melt))
