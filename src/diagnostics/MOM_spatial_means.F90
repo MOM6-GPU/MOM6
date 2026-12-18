@@ -891,10 +891,11 @@ subroutine array_global_min_max(tr_array, G, nk, g_min, g_max, &
     enddo
   else
     ! Only the maximum and minimum values are needed, and not their positions.
-    do k=1,nk ; do j=jsc,jec ; do i=isc,iec ; if (G%mask2dT(i,j) > 0.0) then
-      if (tr_array(i,j,k) > tmax) tmax = tr_array(i,j,k)
-      if (tr_array(i,j,k) < tmin) tmin = tr_array(i,j,k)
-    endif ; enddo ; enddo ; enddo
+    do concurrent (k=1:nk, j=jsc:jec, i=isc:iec, G%mask2dT(i,j) > 0.0) &
+        DO_LOCALITY(reduce(max: tmax) reduce(min: tmin))
+      tmax = max(tmax, tr_array(i,j,k))
+      tmin = min(tmin, tr_array(i,j,k))
+    enddo
   endif
 
   ! A serial search keeps the first of several extreme values that compare as equal, and these
