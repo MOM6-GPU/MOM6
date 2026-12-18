@@ -691,6 +691,7 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
   integer, dimension(2) :: EOSdom ! The i-computational domain for the equation of state
 
   logical :: showCallTree ! If true, show the call tree
+  type(tracer_diabatic_CS), pointer :: tracer_diabatic_CSp ! The block sizes used by tracer_vertdiff
   integer :: i, j, k, is, ie, js, je, Isq, Ieq, Jsq, Jeq, nz
 
   is   = G%isc  ; ie  = G%iec  ; js  = G%jsc  ; je  = G%jec ; nz = GV%ke
@@ -1134,8 +1135,9 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
       ent_t(i,j,K) = ent_s(i,j,K)
     enddo
     if (CS%tracer_tridiag) then
-      call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV)
-      call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV)
+      call extract_tracer_flow_member(CS%tracer_flow_CSp, tracer_diabatic_CSp=tracer_diabatic_CSp)
+      call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV, CS=tracer_diabatic_CSp)
+      call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV, CS=tracer_diabatic_CSp)
     else
       call triDiagTS_Eulerian(G, GV, CS%diabatic_aux_CSp, is, ie, js, je, h, ent_s, tv%T, tv%S)
     endif
@@ -1498,6 +1500,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   integer, dimension(2) :: EOSdom ! The i-computational domain for the equation of state
 
   logical :: showCallTree ! If true, show the call tree
+  type(tracer_diabatic_CS), pointer :: tracer_diabatic_CSp ! The block sizes used by tracer_vertdiff
   integer :: i, j, k, is, ie, js, je, isd, ied, jsd, jed, Isq, Ieq, Jsq, Jeq, nz
 
   is   = G%isc  ; ie  = G%iec  ; js  = G%jsc  ; je  = G%jec ; nz = GV%ke
@@ -1899,8 +1902,9 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     ! Changes T and S via the tridiagonal solver; no change to h
     !$omp target update to(h)
     !$omp target enter data map(to: ent_t, ent_s, tv, tv%T, tv%S)
-    call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV)
-    call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV)
+    call extract_tracer_flow_member(CS%tracer_flow_CSp, tracer_diabatic_CSp=tracer_diabatic_CSp)
+    call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV, CS=tracer_diabatic_CSp)
+    call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV, CS=tracer_diabatic_CSp)
     !$omp target exit data map(from: tv%T, tv%S)
     !$omp target exit data map(release: tv)
     !$omp target exit data map(delete: ent_t, ent_s)
