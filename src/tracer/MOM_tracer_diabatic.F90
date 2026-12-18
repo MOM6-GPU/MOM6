@@ -337,7 +337,7 @@ end subroutine tracer_vertdiff_block
 !! is implemented with an fully implicit upwind advection scheme.  Alternate time units can be
 !! used for the timestep, surface and bottom fluxes and sink_rate provided they are all consistent.
 subroutine tracer_vertdiff_Eulerian(h_old, ent, dt, tr, G, GV, &
-                                    sfc_flux, btm_flux, btm_reservoir, sink_rate, convert_flux_in)
+                                    sfc_flux, btm_flux, btm_reservoir, sink_rate, convert_flux_in, CS)
   type(ocean_grid_type),                     intent(in)    :: G      !< ocean grid structure
   type(verticalGrid_type),                   intent(in)    :: GV     !< ocean vertical grid structure
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)    :: h_old  !< layer thickness before entrainment
@@ -360,19 +360,68 @@ subroutine tracer_vertdiff_Eulerian(h_old, ent, dt, tr, G, GV, &
                                                                      !! [Z T-1 ~> m s-1]
   logical,                          optional,intent(in)    :: convert_flux_in !< True if the specified sfc_flux needs
                                                                      !! to be integrated in time
+  type(tracer_diabatic_CS),         optional,intent(in)    :: CS     !< The control structure returned by a
+                                                                     !! previous call to tracer_diabatic_init.  If
+                                                                     !! absent, the default block sizes are used.
+
+  ! Local variables
+  integer :: nii, njj  ! The resolved i- and j-direction block sizes [nondim].
+
+  nii = default_niblock ; njj = default_njblock
+  if (present(CS)) then ; nii = CS%niblock ; njj = CS%njblock ; endif
+  if (nii == 0) nii = G%iec - G%isc + 1
+  if (njj == 0) njj = G%jec - G%jsc + 1
+
+  call tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, G%isc, G%iec, G%jsc, G%jec, nii, njj, &
+                                      sfc_flux, btm_flux, btm_reservoir, sink_rate, convert_flux_in)
+
+end subroutine tracer_vertdiff_Eulerian
+
+!> Solve the tridiagonal equations of tracer_vertdiff_Eulerian, working on one i-j block of columns
+!! at a time.
+subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js, je, nii, njj, &
+                                          sfc_flux, btm_flux, btm_reservoir, sink_rate, convert_flux_in)
+  type(ocean_grid_type),                     intent(in)    :: G      !< ocean grid structure
+  type(verticalGrid_type),                   intent(in)    :: GV     !< ocean vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)    :: h_old  !< layer thickness before entrainment
+                                                                     !! [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)+1), intent(in)  :: ent    !< Amount of fluid mixed across interfaces
+                                                                     !! [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(inout) :: tr     !< tracer concentration in concentration units [CU]
+  real,                                      intent(in)    :: dt     !< amount of time covered by this call [T ~> s]
+  integer,                                   intent(in)    :: is     !< The start i-index to work on.
+  integer,                                   intent(in)    :: ie     !< The end i-index to work on.
+  integer,                                   intent(in)    :: js     !< The start j-index to work on.
+  integer,                                   intent(in)    :: je     !< The end j-index to work on.
+  integer,                                   intent(in)    :: nii    !< Size of the i-block [nondim].
+  integer,                                   intent(in)    :: njj    !< Size of the j-block [nondim].
+  real, dimension(SZI_(G),SZJ_(G)), optional,intent(in)    :: sfc_flux !< surface flux of the tracer in units of
+                                                                     !! [CU R Z T-1 ~> CU kg m-2 s-1] or
+                                                                     !! [CU H ~> CU m or CU kg m-2] if
+                                                                     !! convert_flux_in is .false.
+  real, dimension(SZI_(G),SZJ_(G)), optional,intent(in)    :: btm_flux !< The (negative upward) bottom flux of the
+                                                                     !! tracer in [CU kg m-2 T-1 ~> CU kg m-2 s-1] or
+                                                                     !! [CU H ~> CU m or CU kg m-2] if
+                                                                     !! convert_flux_in is .false.
+  real, dimension(SZI_(G),SZJ_(G)), optional,intent(inout) :: btm_reservoir !< amount of tracer in a bottom reservoir
+                                                                     !! [CU R Z ~> CU kg m-2]
+  real,                             optional,intent(in)    :: sink_rate !< rate at which the tracer sinks
+                                                                     !! [Z T-1 ~> m s-1]
+  logical,                          optional,intent(in)    :: convert_flux_in !< True if the specified sfc_flux needs
+                                                                     !! to be integrated in time
 
   ! local variables
   real :: sink_dist !< The distance the tracer sinks in a time step [H ~> m or kg m-2].
-  real, dimension(SZI_(G),SZJ_(G)) :: &
+  real, dimension(nii,njj) :: &
     sfc_src, &      !< The time-integrated surface source of the tracer [CU H ~> CU m or CU kg m-2].
     btm_src, &      !< The time-integrated bottom source of the tracer [CU H ~> CU m or CU kg m-2].
     b1, &           !< b1 is used by the tridiagonal solver [H-1 ~> m-1 or m2 kg-1].
     d1              !< d1=1-c1 is used by the tridiagonal solver [nondim].
-  real :: c1(SZI_(G),SZJ_(G),SZK_(GV))    !< c1 is used by the tridiagonal solver [nondim].
-  real :: h_minus_dsink(SZI_(G),SZJ_(G),SZK_(GV)) !< The layer thickness minus the
+  real :: c1(nii,njj,SZK_(GV))    !< c1 is used by the tridiagonal solver [nondim].
+  real :: h_minus_dsink(nii,njj,SZK_(GV)) !< The layer thickness minus the
                     !! difference in sinking rates across the layer [H ~> m or kg m-2].
                     !! By construction, 0 <= h_minus_dsink < h_work.
-  real :: sink(SZI_(G),SZJ_(G),SZK_(GV)+1) !< The tracer's sinking distances at the
+  real :: sink(nii,njj,SZK_(GV)+1) !< The tracer's sinking distances at the
                     !! interfaces, limited to prevent characteristics from
                     !! crossing within a single timestep [H ~> m or kg m-2].
   real :: b_denom_1 !< The first term in the denominator of b1 [H ~> m or kg m-2].
@@ -383,8 +432,12 @@ subroutine tracer_vertdiff_Eulerian(h_old, ent, dt, tr, G, GV, &
   logical :: convert_flux
   logical :: use_reservoir !< True if there is a bottom reservoir for the tracer.
 
-  integer :: i, j, k, is, ie, js, je, nz
-  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec ; nz = GV%ke
+  integer :: i, j, k, nz
+  integer :: isb, ieb           ! The i-index bounds of the current block.
+  integer :: jsb, jeb           ! The j-index bounds of the current block.
+  integer :: ii, jj             ! Block-local i- and j-index loop variables.
+  integer :: iie, jje           ! The i- and j-extents of the current block.
+  nz = GV%ke
 
   if (nz == 1) then
     call MOM_error(WARNING, "MOM_tracer_diabatic.F90, tracer_vertdiff called "//&
@@ -405,152 +458,185 @@ subroutine tracer_vertdiff_Eulerian(h_old, ent, dt, tr, G, GV, &
   !$omp target enter data map(to: btm_flux) if(present(btm_flux))
   !$omp target enter data map(to: btm_reservoir) if(present(btm_reservoir))
 
-  do concurrent (j=js:je, i=is:ie)
-    sfc_src(i,j) = 0.0 ; btm_src(i,j) = 0.0
-  enddo
-  if (present(sfc_flux)) then
-    if (convert_flux) then
-      do concurrent (j=js:je, i=is:ie)
-        sfc_src(i,j) = (sfc_flux(i,j)*dt) * GV%RZ_to_H
-      enddo
-    else
-      do concurrent (j=js:je, i=is:ie)
-        sfc_src(i,j) = sfc_flux(i,j)
-      enddo
-    endif
-  endif
-  if (present(btm_flux)) then
-    if (convert_flux) then
-      do concurrent (j=js:je, i=is:ie)
-        btm_src(i,j) = (btm_flux(i,j)*dt) * GV%kg_m2_to_H
-      enddo
-    else
-      do concurrent (j=js:je, i=is:ie)
-        btm_src(i,j) = btm_flux(i,j)
-      enddo
-    endif
-  endif
+  ! The global indices are found as ii + (isb - 1) because ifx makes this routine about 20%
+  ! slower when they are found as isb + ii - 1.
+  do jsb=js,je,njj ; do isb=is,ie,nii
+    jeb = min(je, jsb+njj-1) ; ieb = min(ie, isb+nii-1)
+    jje = jeb - jsb + 1 ; iie = ieb - isb + 1
 
-  if (present(sink_rate)) then
-    ! Find the sinking rates at all interfaces, limiting them if necesary
-    ! so that the characteristics do not cross within a timestep.
-    !   If a non-constant sinking rate were used, that would be incorprated
-    ! here.
-    if (use_reservoir) then
-      do concurrent (j=js:je, i=is:ie)
-        sink(i,j,nz+1) = sink_dist
+    do concurrent (jj=1:jje, ii=1:iie)
+      sfc_src(ii,jj) = 0.0 ; btm_src(ii,jj) = 0.0
+    enddo
+    if (present(sfc_flux)) then
+      if (convert_flux) then
+        do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+          i = ii + (isb - 1) ; j = jj + (jsb - 1)
+          sfc_src(ii,jj) = (sfc_flux(i,j)*dt) * GV%RZ_to_H
+        enddo
+      else
+        do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+          i = ii + (isb - 1) ; j = jj + (jsb - 1)
+          sfc_src(ii,jj) = sfc_flux(i,j)
+        enddo
+      endif
+    endif
+    if (present(btm_flux)) then
+      if (convert_flux) then
+        do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+          i = ii + (isb - 1) ; j = jj + (jsb - 1)
+          btm_src(ii,jj) = (btm_flux(i,j)*dt) * GV%kg_m2_to_H
+        enddo
+      else
+        do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+          i = ii + (isb - 1) ; j = jj + (jsb - 1)
+          btm_src(ii,jj) = btm_flux(i,j)
+        enddo
+      endif
+    endif
+
+    if (present(sink_rate)) then
+      ! Find the sinking rates at all interfaces, limiting them if necesary
+      ! so that the characteristics do not cross within a timestep.
+      !   If a non-constant sinking rate were used, that would be incorprated
+      ! here.
+      if (use_reservoir) then
+        do concurrent (jj=1:jje, ii=1:iie)
+          sink(ii,jj,nz+1) = sink_dist
+        enddo
+        do concurrent (jj=1:jje) DO_LOCALITY(local(j))
+          j = jj + (jsb - 1)
+          do k=2,nz ; do concurrent (ii=1:iie) DO_LOCALITY(local(i))
+            i = ii + (isb - 1)
+            sink(ii,jj,K) = sink_dist ; h_minus_dsink(ii,jj,k) = h_old(i,j,k)
+          enddo ; enddo
+        enddo
+      else
+        do concurrent (jj=1:jje, ii=1:iie)
+          sink(ii,jj,nz+1) = 0.0
+        enddo
+        ! Find the limited sinking distance at the interfaces.
+        do concurrent (jj=1:jje) DO_LOCALITY(local(j))
+          j = jj + (jsb - 1)
+          do k=nz,2,-1 ; do concurrent (ii=1:iie) DO_LOCALITY(local(i))
+            i = ii + (isb - 1)
+            if (sink(ii,jj,K+1) >= sink_dist) then
+              sink(ii,jj,K) = sink_dist
+              h_minus_dsink(ii,jj,k) = h_old(i,j,k) + (sink(ii,jj,K+1) - sink(ii,jj,K))
+            elseif (sink(ii,jj,K+1) + h_old(i,j,k) < sink_dist) then
+              sink(ii,jj,K) = sink(ii,jj,K+1) + h_old(i,j,k)
+              h_minus_dsink(ii,jj,k) = 0.0
+            else
+              sink(ii,jj,K) = sink_dist
+              h_minus_dsink(ii,jj,k) = (h_old(i,j,k) + sink(ii,jj,K+1)) - sink(ii,jj,K)
+            endif
+          enddo ; enddo
+        enddo
+      endif
+      do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+        i = ii + (isb - 1) ; j = jj + (jsb - 1)
+        sink(ii,jj,1) = 0.0 ; h_minus_dsink(ii,jj,1) = (h_old(i,j,1) + sink(ii,jj,2))
       enddo
-      do concurrent (j=js:je)
-        do k=2,nz ; do concurrent (i=is:ie)
-          sink(i,j,K) = sink_dist ; h_minus_dsink(i,j,k) = h_old(i,j,k)
+
+      ! Now solve the tridiagonal equation for the tracer concentrations.
+      do concurrent (jj=1:jje, ii=1:iie, G%mask2dT(ii+(isb-1),jj+(jsb-1)) > 0.0) &
+        DO_LOCALITY(local(i, j, b_denom_1, h_tr))
+        i = ii + (isb - 1) ; j = jj + (jsb - 1)
+        b_denom_1 = h_minus_dsink(ii,jj,1) + ent(i,j,1) + h_neglect
+        b1(ii,jj) = 1.0 / (b_denom_1 + ent(i,j,2))
+        d1(ii,jj) = b_denom_1 * b1(ii,jj)
+        h_tr = h_old(i,j,1) + h_neglect
+        tr(i,j,1) = (b1(ii,jj)*h_tr)*tr(i,j,1) + b1(ii,jj)*sfc_src(ii,jj)
+      enddo
+      do concurrent (jj=1:jje) DO_LOCALITY(local(j))
+        j = jj + (jsb - 1)
+        do k=2,nz-1 ; do concurrent (ii=1:iie, G%mask2dT(ii+(isb-1),j) > 0.0) DO_LOCALITY(local(i, b_denom_1, h_tr))
+          i = ii + (isb - 1)
+          c1(ii,jj,k) = ent(i,j,K) * b1(ii,jj)
+          b_denom_1 = h_minus_dsink(ii,jj,k) + d1(ii,jj) * (ent(i,j,K) + sink(ii,jj,K)) + &
+                      h_neglect
+          b1(ii,jj) = 1.0 / (b_denom_1 + ent(i,j,K+1))
+          d1(ii,jj) = b_denom_1 * b1(ii,jj)
+          h_tr = h_old(i,j,k) + h_neglect
+          tr(i,j,k) = b1(ii,jj) * (h_tr * tr(i,j,k) + &
+                                   (ent(i,j,K) + sink(ii,jj,K)) * tr(i,j,k-1))
         enddo ; enddo
       enddo
-    else
-      do concurrent (j=js:je, i=is:ie)
-        sink(i,j,nz+1) = 0.0
-      enddo
-      ! Find the limited sinking distance at the interfaces.
-      do concurrent (j=js:je)
-        do k=nz,2,-1 ; do concurrent (i=is:ie)
-          if (sink(i,j,K+1) >= sink_dist) then
-            sink(i,j,K) = sink_dist
-            h_minus_dsink(i,j,k) = h_old(i,j,k) + (sink(i,j,K+1) - sink(i,j,K))
-          elseif (sink(i,j,K+1) + h_old(i,j,k) < sink_dist) then
-            sink(i,j,K) = sink(i,j,K+1) + h_old(i,j,k)
-            h_minus_dsink(i,j,k) = 0.0
-          else
-            sink(i,j,K) = sink_dist
-            h_minus_dsink(i,j,k) = (h_old(i,j,k) + sink(i,j,K+1)) - sink(i,j,K)
-          endif
-        enddo ; enddo
-      enddo
-    endif
-    do concurrent (j=js:je, i=is:ie)
-      sink(i,j,1) = 0.0 ; h_minus_dsink(i,j,1) = (h_old(i,j,1) + sink(i,j,2))
-    enddo
-
-    ! Now solve the tridiagonal equation for the tracer concentrations.
-    do concurrent (j=js:je, i=is:ie, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(b_denom_1, h_tr))
-      b_denom_1 = h_minus_dsink(i,j,1) + ent(i,j,1) + h_neglect
-      b1(i,j) = 1.0 / (b_denom_1 + ent(i,j,2))
-      d1(i,j) = b_denom_1 * b1(i,j)
-      h_tr = h_old(i,j,1) + h_neglect
-      tr(i,j,1) = (b1(i,j)*h_tr)*tr(i,j,1) + b1(i,j)*sfc_src(i,j)
-    enddo
-    do concurrent (j=js:je)
-      do k=2,nz-1 ; do concurrent (i=is:ie, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(b_denom_1, h_tr))
-        c1(i,j,k) = ent(i,j,K) * b1(i,j)
-        b_denom_1 = h_minus_dsink(i,j,k) + d1(i,j) * (ent(i,j,K) + sink(i,j,K)) + &
+      do concurrent (jj=1:jje, ii=1:iie, G%mask2dT(ii+(isb-1),jj+(jsb-1)) > 0.0) &
+        DO_LOCALITY(local(i, j, b_denom_1, h_tr))
+        i = ii + (isb - 1) ; j = jj + (jsb - 1)
+        c1(ii,jj,nz) = ent(i,j,nz) * b1(ii,jj)
+        b_denom_1 = h_minus_dsink(ii,jj,nz) + d1(ii,jj) * (ent(i,j,nz) + sink(ii,jj,nz)) + &
                     h_neglect
-        b1(i,j) = 1.0 / (b_denom_1 + ent(i,j,K+1))
-        d1(i,j) = b_denom_1 * b1(i,j)
-        h_tr = h_old(i,j,k) + h_neglect
-        tr(i,j,k) = b1(i,j) * (h_tr * tr(i,j,k) + &
-                               (ent(i,j,K) + sink(i,j,K)) * tr(i,j,k-1))
-      enddo ; enddo
-    enddo
-    do concurrent (j=js:je, i=is:ie, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(b_denom_1, h_tr))
-      c1(i,j,nz) = ent(i,j,nz) * b1(i,j)
-      b_denom_1 = h_minus_dsink(i,j,nz) + d1(i,j) * (ent(i,j,nz) + sink(i,j,nz)) + &
-                  h_neglect
-      b1(i,j) = 1.0 / (b_denom_1 + ent(i,j,nz+1))
-      h_tr = h_old(i,j,nz) + h_neglect
-      tr(i,j,nz) = b1(i,j) * ((h_tr * tr(i,j,nz) + btm_src(i,j)) + &
-                              (ent(i,j,nz) + sink(i,j,nz)) * tr(i,j,nz-1))
-    enddo
+        b1(ii,jj) = 1.0 / (b_denom_1 + ent(i,j,nz+1))
+        h_tr = h_old(i,j,nz) + h_neglect
+        tr(i,j,nz) = b1(ii,jj) * ((h_tr * tr(i,j,nz) + btm_src(ii,jj)) + &
+                                  (ent(i,j,nz) + sink(ii,jj,nz)) * tr(i,j,nz-1))
+      enddo
 
-    do concurrent (j=js:je)
-      do k=nz-1,1,-1 ; do concurrent (i=is:ie, G%mask2dT(i,j) > 0.0)
-        tr(i,j,k) = tr(i,j,k) + c1(i,j,k+1)*tr(i,j,k+1)
-      enddo ; enddo
-    enddo
+      do concurrent (jj=1:jje) DO_LOCALITY(local(j))
+        j = jj + (jsb - 1)
+        do k=nz-1,1,-1 ; do concurrent (ii=1:iie, G%mask2dT(ii+(isb-1),j) > 0.0) DO_LOCALITY(local(i))
+          i = ii + (isb - 1)
+          tr(i,j,k) = tr(i,j,k) + c1(ii,jj,k+1)*tr(i,j,k+1)
+        enddo ; enddo
+      enddo
 
-    !   The bottom reservoir uses the bottom layer concentration from the end of the downward
-    ! sweep, which the upward sweep does not change, so it is updated after the solver.
-    if (present(btm_reservoir)) then
-      do concurrent (j=js:je, i=is:ie, G%mask2dT(i,j) > 0.0)
-        btm_reservoir(i,j) = btm_reservoir(i,j) + (sink(i,j,nz+1)*tr(i,j,nz)) * GV%H_to_RZ
+      !   The bottom reservoir uses the bottom layer concentration from the end of the downward
+      ! sweep, which the upward sweep does not change, so it is updated after the solver.
+      if (present(btm_reservoir)) then
+        do concurrent (jj=1:jje, ii=1:iie, G%mask2dT(ii+(isb-1),jj+(jsb-1)) > 0.0) DO_LOCALITY(local(i, j))
+          i = ii + (isb - 1) ; j = jj + (jsb - 1)
+          btm_reservoir(i,j) = btm_reservoir(i,j) + (sink(ii,jj,nz+1)*tr(i,j,nz)) * GV%H_to_RZ
+        enddo
+      endif
+    else
+      do concurrent (jj=1:jje, ii=1:iie, G%mask2dT(ii+(isb-1),jj+(jsb-1)) > 0.0) &
+        DO_LOCALITY(local(i, j, b_denom_1, h_tr))
+        i = ii + (isb - 1) ; j = jj + (jsb - 1)
+        h_tr = h_old(i,j,1) + h_neglect
+        b_denom_1 = h_tr + ent(i,j,1)
+        b1(ii,jj) = 1.0 / (b_denom_1 + ent(i,j,2))
+        d1(ii,jj) = h_tr * b1(ii,jj)
+        tr(i,j,1) = (b1(ii,jj)*h_tr)*tr(i,j,1) + b1(ii,jj)*sfc_src(ii,jj)
+      enddo
+      do concurrent (jj=1:jje) DO_LOCALITY(local(j))
+        j = jj + (jsb - 1)
+        do k=2,nz-1 ; do concurrent (ii=1:iie, G%mask2dT(ii+(isb-1),j) > 0.0) DO_LOCALITY(local(i, b_denom_1, h_tr))
+          i = ii + (isb - 1)
+          c1(ii,jj,k) = ent(i,j,K) * b1(ii,jj)
+          h_tr = h_old(i,j,k) + h_neglect
+          b_denom_1 = h_tr + d1(ii,jj) * ent(i,j,K)
+          b1(ii,jj) = 1.0 / (b_denom_1 + ent(i,j,K+1))
+          d1(ii,jj) = b_denom_1 * b1(ii,jj)
+          tr(i,j,k) = b1(ii,jj) * (h_tr * tr(i,j,k) + ent(i,j,K) * tr(i,j,k-1))
+        enddo ; enddo
+      enddo
+      do concurrent (jj=1:jje, ii=1:iie, G%mask2dT(ii+(isb-1),jj+(jsb-1)) > 0.0) &
+        DO_LOCALITY(local(i, j, b_denom_1, h_tr))
+        i = ii + (isb - 1) ; j = jj + (jsb - 1)
+        c1(ii,jj,nz) = ent(i,j,nz) * b1(ii,jj)
+        h_tr = h_old(i,j,nz) + h_neglect
+        b_denom_1 = h_tr + d1(ii,jj)*ent(i,j,nz)
+        b1(ii,jj) = 1.0 / ( b_denom_1 + ent(i,j,nz+1))
+        tr(i,j,nz) = b1(ii,jj) * (( h_tr * tr(i,j,nz) + btm_src(ii,jj)) + &
+                                  ent(i,j,nz) * tr(i,j,nz-1))
+      enddo
+      do concurrent (jj=1:jje) DO_LOCALITY(local(j))
+        j = jj + (jsb - 1)
+        do k=nz-1,1,-1 ; do concurrent (ii=1:iie, G%mask2dT(ii+(isb-1),j) > 0.0) DO_LOCALITY(local(i))
+          i = ii + (isb - 1)
+          tr(i,j,k) = tr(i,j,k) + c1(ii,jj,k+1)*tr(i,j,k+1)
+        enddo ; enddo
       enddo
     endif
-  else
-    do concurrent (j=js:je, i=is:ie, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(b_denom_1, h_tr))
-      h_tr = h_old(i,j,1) + h_neglect
-      b_denom_1 = h_tr + ent(i,j,1)
-      b1(i,j) = 1.0 / (b_denom_1 + ent(i,j,2))
-      d1(i,j) = h_tr * b1(i,j)
-      tr(i,j,1) = (b1(i,j)*h_tr)*tr(i,j,1) + b1(i,j)*sfc_src(i,j)
-    enddo
-    do concurrent (j=js:je)
-      do k=2,nz-1 ; do concurrent (i=is:ie, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(b_denom_1, h_tr))
-        c1(i,j,k) = ent(i,j,K) * b1(i,j)
-        h_tr = h_old(i,j,k) + h_neglect
-        b_denom_1 = h_tr + d1(i,j) * ent(i,j,K)
-        b1(i,j) = 1.0 / (b_denom_1 + ent(i,j,K+1))
-        d1(i,j) = b_denom_1 * b1(i,j)
-        tr(i,j,k) = b1(i,j) * (h_tr * tr(i,j,k) + ent(i,j,K) * tr(i,j,k-1))
-      enddo ; enddo
-    enddo
-    do concurrent (j=js:je, i=is:ie, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(b_denom_1, h_tr))
-      c1(i,j,nz) = ent(i,j,nz) * b1(i,j)
-      h_tr = h_old(i,j,nz) + h_neglect
-      b_denom_1 = h_tr + d1(i,j)*ent(i,j,nz)
-      b1(i,j) = 1.0 / ( b_denom_1 + ent(i,j,nz+1))
-      tr(i,j,nz) = b1(i,j) * (( h_tr * tr(i,j,nz) + btm_src(i,j)) + &
-                              ent(i,j,nz) * tr(i,j,nz-1))
-    enddo
-    do concurrent (j=js:je)
-      do k=nz-1,1,-1 ; do concurrent (i=is:ie, G%mask2dT(i,j) > 0.0)
-        tr(i,j,k) = tr(i,j,k) + c1(i,j,k+1)*tr(i,j,k+1)
-      enddo ; enddo
-    enddo
-  endif
+  enddo ; enddo ! ij block loop
 
   !$omp target exit data map(from: btm_reservoir) if(present(btm_reservoir))
   !$omp target exit data map(release: btm_flux) if(present(btm_flux))
   !$omp target exit data map(release: sfc_flux) if(present(sfc_flux))
   !$omp target exit data map(delete: sfc_src, btm_src, b1, d1, c1, h_minus_dsink, sink)
 
-end subroutine tracer_vertdiff_Eulerian
+end subroutine tracer_vertdiff_Eulerian_block
 
 
 !> This routine is modeled after applyBoundaryFluxesInOut in MOM_diabatic_aux.F90
