@@ -1105,6 +1105,7 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
   !$omp   if(CS%use_temperature .and. associated(fluxes%sw))
   !$omp target enter data map(to: fluxes%seaice_melt_heat) &
   !$omp   if(CS%use_temperature .and. associated(fluxes%seaice_melt_heat))
+  !$omp target enter data map(to: fluxes%heat_added) if(CS%use_temperature .and. associated(fluxes%heat_added))
   !$omp target enter data map(to: tv) if(CS%use_temperature)
   !$omp target enter data map(to: tv%TempxPmE) &
   !$omp   if(CS%use_temperature .and. .not.associated(fluxes%heat_content_evap) .and. associated(tv%TempxPmE))
@@ -1187,10 +1188,9 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
     if (associated(tv%frazil)) then ; do concurrent (j=js:je, i=is:ie)
       heat_in(i,j) = heat_in(i,j) + G%areaT(i,j) * tv%frazil(i,j)
     enddo ; endif
-    !$omp target update from(heat_in)
-    if (associated(fluxes%heat_added)) then ; do j=js,je ; do i=is,ie
+    if (associated(fluxes%heat_added)) then ; do concurrent (j=js:je, i=is:ie)
       heat_in(i,j) = heat_in(i,j) + dt*G%areaT(i,j) * fluxes%heat_added(i,j)
-    enddo ; enddo ; endif
+    enddo ; endif
 !    if (associated(sfc_state%sw_lost)) then ; do j=js,je ; do i=is,ie
 !      sfc_state%sw_lost must be in units of [Q R Z ~> J m-2]
 !      heat_in(i,j) = heat_in(i,j) - G%areaT(i,j) * sfc_state%sw_lost(i,j)
@@ -1208,7 +1208,6 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
       associated(fluxes%evap)) then
     ! The on-PE sums are stored here, but the sums across PEs are deferred to
     ! the next call to write_energy to avoid extra barriers.
-    !$omp target update to(heat_in) if(CS%use_temperature)
     isr = is - (G%isd-1) ; ier = ie - (G%isd-1) ; jsr = js - (G%jsd-1) ; jer = je - (G%jsd-1)
     FW_in_EFP   = reproducing_sum_EFP(FW_in,   isr, ier, jsr, jer, only_on_PE=.true., &
                                       unscale=US%RZL2_to_kg)
@@ -1227,6 +1226,7 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
   !$omp target exit data map(release: tv%TempxPmE) &
   !$omp   if(CS%use_temperature .and. .not.associated(fluxes%heat_content_evap) .and. associated(tv%TempxPmE))
   !$omp target exit data map(release: tv) if(CS%use_temperature)
+  !$omp target exit data map(release: fluxes%heat_added) if(CS%use_temperature .and. associated(fluxes%heat_added))
   !$omp target exit data map(release: fluxes%seaice_melt_heat) &
   !$omp   if(CS%use_temperature .and. associated(fluxes%seaice_melt_heat))
   !$omp target exit data map(release: fluxes%sw, fluxes%lw, fluxes%latent, fluxes%sens) &
