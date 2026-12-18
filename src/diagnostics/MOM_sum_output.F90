@@ -1101,6 +1101,8 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
   !$omp                           fluxes%lrunoff, fluxes%frunoff, fluxes%lrunoff_glc, fluxes%frunoff_glc) &
   !$omp   if(associated(fluxes%evap) .and. associated(fluxes%lprec) .and. associated(fluxes%fprec))
   !$omp target enter data map(to: fluxes%seaice_melt) if(associated(fluxes%seaice_melt))
+  !$omp target enter data map(to: fluxes%sw, fluxes%lw, fluxes%latent, fluxes%sens) &
+  !$omp   if(CS%use_temperature .and. associated(fluxes%sw))
 
   do concurrent (j=jsd:jed, i=isd:ied)
     FW_in(i,j) = 0.0
@@ -1126,13 +1128,13 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
   do concurrent (j=jsd:jed, i=isd:ied)
     salt_in(i,j) = 0.0 ; heat_in(i,j) = 0.0
   enddo
-  !$omp target update from(heat_in)
   if (CS%use_temperature) then
 
-    if (associated(fluxes%sw)) then ; do j=js,je ; do i=is,ie
+    if (associated(fluxes%sw)) then ; do concurrent (j=js:je, i=is:ie)
       heat_in(i,j) = heat_in(i,j) + dt * G%areaT(i,j) * (fluxes%sw(i,j) + &
              (fluxes%lw(i,j) + (fluxes%latent(i,j) + fluxes%sens(i,j))))
-    enddo ; enddo ; endif
+    enddo ; endif
+    !$omp target update from(heat_in)
 
     if (associated(fluxes%seaice_melt_heat)) then ; do j=js,je ; do i=is,ie
       heat_in(i,j) = heat_in(i,j) + dt * G%areaT(i,j) * &
@@ -1197,7 +1199,7 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
       associated(fluxes%evap)) then
     ! The on-PE sums are stored here, but the sums across PEs are deferred to
     ! the next call to write_energy to avoid extra barriers.
-    !$omp target update to(heat_in)
+    !$omp target update to(heat_in) if(CS%use_temperature)
     isr = is - (G%isd-1) ; ier = ie - (G%isd-1) ; jsr = js - (G%jsd-1) ; jer = je - (G%jsd-1)
     FW_in_EFP   = reproducing_sum_EFP(FW_in,   isr, ier, jsr, jer, only_on_PE=.true., &
                                       unscale=US%RZL2_to_kg)
@@ -1211,6 +1213,8 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
     CS%net_heat_in_EFP    = CS%net_heat_in_EFP    + heat_in_EFP
   endif
 
+  !$omp target exit data map(release: fluxes%sw, fluxes%lw, fluxes%latent, fluxes%sens) &
+  !$omp   if(CS%use_temperature .and. associated(fluxes%sw))
   !$omp target exit data map(release: fluxes%seaice_melt) if(associated(fluxes%seaice_melt))
   !$omp target exit data map(release: fluxes%evap, fluxes%lprec, fluxes%fprec, fluxes%vprec, &
   !$omp                              fluxes%lrunoff, fluxes%frunoff, fluxes%lrunoff_glc, fluxes%frunoff_glc) &
