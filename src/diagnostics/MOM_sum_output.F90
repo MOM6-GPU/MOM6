@@ -1108,6 +1108,7 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
   !$omp target enter data map(to: tv) if(CS%use_temperature)
   !$omp target enter data map(to: tv%TempxPmE) &
   !$omp   if(CS%use_temperature .and. .not.associated(fluxes%heat_content_evap) .and. associated(tv%TempxPmE))
+  !$omp target enter data map(to: tv%internal_heat) if(CS%use_temperature .and. associated(tv%internal_heat))
 
   do concurrent (j=jsd:jed, i=isd:ied)
     FW_in(i,j) = 0.0
@@ -1175,14 +1176,14 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
         heat_in(i,j) = heat_in(i,j) + (tv%C_p * sfc_state%SST(i,j)) * FW_in(i,j)
       enddo
     endif
-    !$omp target update from(heat_in)
 
     ! The following heat sources may or may not be used.
     if (associated(tv%internal_heat)) then
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie)
         heat_in(i,j) = heat_in(i,j) + (tv%C_p * G%areaT(i,j)) * tv%internal_heat(i,j)
-      enddo ; enddo
+      enddo
     endif
+    !$omp target update from(heat_in)
     if (associated(tv%frazil)) then ; do j=js,je ; do i=is,ie
       heat_in(i,j) = heat_in(i,j) + G%areaT(i,j) * tv%frazil(i,j)
     enddo ; enddo ; endif
@@ -1220,6 +1221,7 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
     CS%net_heat_in_EFP    = CS%net_heat_in_EFP    + heat_in_EFP
   endif
 
+  !$omp target exit data map(release: tv%internal_heat) if(CS%use_temperature .and. associated(tv%internal_heat))
   !$omp target exit data map(release: tv%TempxPmE) &
   !$omp   if(CS%use_temperature .and. .not.associated(fluxes%heat_content_evap) .and. associated(tv%TempxPmE))
   !$omp target exit data map(release: tv) if(CS%use_temperature)
