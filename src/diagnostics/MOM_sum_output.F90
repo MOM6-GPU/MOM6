@@ -1094,6 +1094,8 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
 
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
 
+  !$omp target enter data map(alloc: FW_in, salt_in, heat_in)
+
   FW_in(:,:) = 0.0
   if (associated(fluxes%evap)) then
     if (associated(fluxes%lprec) .and. associated(fluxes%fprec)) then
@@ -1181,6 +1183,7 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
       associated(fluxes%evap)) then
     ! The on-PE sums are stored here, but the sums across PEs are deferred to
     ! the next call to write_energy to avoid extra barriers.
+    !$omp target update to(FW_in, salt_in, heat_in)
     isr = is - (G%isd-1) ; ier = ie - (G%isd-1) ; jsr = js - (G%jsd-1) ; jer = je - (G%jsd-1)
     FW_in_EFP   = reproducing_sum_EFP(FW_in,   isr, ier, jsr, jer, only_on_PE=.true., &
                                       unscale=US%RZL2_to_kg)
@@ -1193,6 +1196,8 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
     CS%net_salt_in_EFP    = CS%net_salt_in_EFP    + salt_in_EFP
     CS%net_heat_in_EFP    = CS%net_heat_in_EFP    + heat_in_EFP
   endif
+
+  !$omp target exit data map(delete: FW_in, salt_in, heat_in)
 
 end subroutine accumulate_net_input
 
