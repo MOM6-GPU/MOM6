@@ -893,6 +893,7 @@ subroutine mixedlayer_restrat_Bodner(CS, G, GV, US, h, uhtr, vhtr, tv, forces, d
   integer :: istart, iend ! The first and last column of the tile being worked on [nondim]
   integer :: i, j, k, is, ie, js, je, Isq, Ieq, Jsq, Jeq, nz
   logical :: Lam2_available
+  !$ logical :: host_ustar ! True if the host code below reads U_star_2d
 
   is  = G%isc  ; ie  = G%iec  ; js  = G%jsc  ; je  = G%jec ; nz = GV%ke
   Isq = G%IscB ; Ieq = G%IecB ; Jsq = G%JscB ; Jeq = G%JecB
@@ -1008,6 +1009,10 @@ subroutine mixedlayer_restrat_Bodner(CS, G, GV, US, h, uhtr, vhtr, tv, forces, d
   do concurrent (j=js-1:je+1, i=is-1:ie+1)
     CS%MLD_filtered_slow(i,j) = big_H(i,j)
   enddo
+
+  !$ host_ustar = (CS%answer_date < 20240201) .or. (CS%id_lfbod > 0)
+  !$ if (allocated(tv%SpV_avg) .and. .not.(GV%Boussinesq .or. GV%semi_Boussinesq)) host_ustar = .true.
+  !$omp target update from(U_star_2d) if(host_ustar)
 
   ! Estimate w'u' at h-points, with a floor to avoid division by zero later.
   if (allocated(tv%SpV_avg) .and. .not.(GV%Boussinesq .or. GV%semi_Boussinesq)) then
