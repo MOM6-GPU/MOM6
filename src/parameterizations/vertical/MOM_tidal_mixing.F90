@@ -31,6 +31,7 @@ use CVMix_put_get,          only : CVMix_put
 implicit none ; private
 
 #include <MOM_memory.h>
+#include "do_concurrent_compat.h"
 
 public tidal_mixing_init
 public setup_tidal_diagnostics
@@ -1627,19 +1628,27 @@ subroutine post_tidal_diagnostics(G, GV, h ,CS)
   if (allocated(CS%dd%tidal_qe_md)) deallocate(CS%dd%tidal_qe_md)
 end subroutine post_tidal_diagnostics
 
-!> This subroutine returns a zonal slice of the topographic roughness amplitudes
-subroutine tidal_mixing_h_amp(h_amp, G, j, CS)
-  type(ocean_grid_type),    intent(in)  :: G     !< The ocean's grid structure
-  real, dimension(SZI_(G)), intent(out) :: h_amp !< The topographic roughness amplitude [Z ~> m]
-  integer,                  intent(in)  :: j     !< j-index of the row to work on
-  type(tidal_mixing_cs),    intent(in)  :: CS    !< The control structure for this module
+!> This subroutine returns the topographic roughness amplitudes in a block of columns
+subroutine tidal_mixing_h_amp(h_amp, isb, ieb, jsb, jeb, njj, G, CS)
+  type(ocean_grid_type),        intent(in)  :: G     !< The ocean's grid structure
+  integer,                      intent(in)  :: isb   !< Starting i-index to work on
+  integer,                      intent(in)  :: ieb   !< Ending i-index to work on
+  integer,                      intent(in)  :: jsb   !< Starting j-index to work on
+  integer,                      intent(in)  :: jeb   !< Ending j-index to work on
+  integer,                      intent(in)  :: njj   !< Size of the j-block [nondim].
+  real, dimension(SZI_(G),njj), intent(out) :: h_amp !< The topographic roughness amplitude [Z ~> m]
+  type(tidal_mixing_cs),        intent(in)  :: CS    !< The control structure for this module
 
-  integer :: i
+  integer :: i, j, jj
 
-  h_amp(:) = 0.0
   if ( CS%Int_tide_dissipation .and. .not. CS%use_CVMix_tidal ) then
-    do i=G%isc,G%iec
-      h_amp(i) = sqrt(CS%h2(i,j))
+    do concurrent (jj=1:jeb-jsb+1, i=isb:ieb) DO_LOCALITY(local(j))
+      j = jsb+jj-1
+      h_amp(i,jj) = sqrt(CS%h2(i,j))
+    enddo
+  else
+    do concurrent (jj=1:jeb-jsb+1, i=isb:ieb)
+      h_amp(i,jj) = 0.0
     enddo
   endif
 

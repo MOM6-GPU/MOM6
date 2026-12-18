@@ -1436,14 +1436,8 @@ subroutine find_N2(h, tv, T_f, S_f, fluxes, isb, ieb, jsb, jeb, nii, njj, dz, G,
     do_i(ii,jj) = (G%mask2dT(i,j) > 0.0)
   enddo
 
-  if (CS%use_tidal_mixing) then
-    !$omp target update from(h_amp)
-    do j=jsb,jeb
-      ! TODO: tile/port get tidal_mixing_h_amp to recognise tile bounds.
-      call tidal_mixing_h_amp(h_amp(:,j-jsb+1), G, j, CS%tidal_mixing)
-    enddo
-    !$omp target update to(h_amp)
-  endif
+  if (CS%use_tidal_mixing) &
+    call tidal_mixing_h_amp(h_amp, isb, ieb, jsb, jeb, njj, G, CS%tidal_mixing)
 
   !$omp target
   do k=nz,2,-1
