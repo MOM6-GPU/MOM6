@@ -209,7 +209,9 @@ subroutine mixedlayer_restrat(h, uhtr, vhtr, tv, forces, dt, MLD, h_MLD, bflux, 
 
   if (GV%nkml>0) then
     ! Original form, written for the isopycnal model with a bulk mixed layer
+    !$omp target update from(h, uhtr, vhtr)
     call mixedlayer_restrat_BML(h, uhtr, vhtr, tv, forces, dt, G, GV, US, CS)
+    !$omp target update to(h, uhtr, vhtr)
   elseif (CS%use_Bodner) then
     ! Implementation of Bodner et al., 2023
     if (haveLam2) then
@@ -217,12 +219,11 @@ subroutine mixedlayer_restrat(h, uhtr, vhtr, tv, forces, dt, MLD, h_MLD, bflux, 
     else
       call mixedlayer_restrat_Bodner(CS, G, GV, US, h, uhtr, vhtr, tv, forces, dt, MLD, h_MLD, bflux)
     endif
-    ! The Bodner scheme updates h, uhtr and vhtr on the device.  Refresh the host copies here,
-    ! since the caller runs the halo update on them and then pushes them back to the device.
-    !$omp target update from(h, uhtr, vhtr)
   else
     ! Implementation of Fox-Kemper et al., 2008, to work in general coordinates
+    !$omp target update from(h, uhtr, vhtr)
     call mixedlayer_restrat_OM4(h, uhtr, vhtr, tv, forces, dt, h_MLD, VarMix, G, GV, US, CS)
+    !$omp target update to(h, uhtr, vhtr)
   endif
 
 end subroutine mixedlayer_restrat
