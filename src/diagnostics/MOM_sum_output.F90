@@ -570,7 +570,8 @@ subroutine write_energy(u, v, h, tv, day, n, G, GV, US, CS, tracer_CSp, dt_forci
   if (.not.CS%initialized) call MOM_error(FATAL, &
          "write_energy: Module must be initialized before it is used.")
 
-  ! The tracer stock calculations read the host copy of h, which must be copied from the device.
+  ! In non-Boussinesq mode with do_APE_calc, find_eta below reads the host copy of h, which must be
+  ! copied from the device.
   !$omp target update from(h)
 
   !$omp target enter data map(alloc: areaTm, tmp1, PE_pt, Salt_int, Temp_int, eta, Z_0APE)

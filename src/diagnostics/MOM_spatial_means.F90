@@ -519,20 +519,31 @@ function global_mass_int_EFP(h, G, GV, var, on_PE_only, scale, unscale)
   if (present(unscale)) then ; scalefac = unscale * scalefac
   elseif (present(scale)) then ; scalefac = scale * scalefac ; endif
 
-  tmpForSum(:,:) = 0.0
+  !$omp target enter data map(alloc: tmpForSum)
   if (present(var)) then
-    do k=1,nz ; do j=js,je ; do i=is,ie
-      tmpForSum(i,j) = tmpForSum(i,j) + var(i,j,k) * &
-                ((scalefac * h(i,j,k)) * (G%areaT(i,j) * G%mask2dT(i,j)))
-    enddo ; enddo ; enddo
+    do concurrent (j=js:je) DO_LOCALITY(local(k))
+      do concurrent (i=is:ie)
+        tmpForSum(i,j) = 0.0
+      enddo
+      do k=1,nz ; do concurrent (i=is:ie)
+        tmpForSum(i,j) = tmpForSum(i,j) + var(i,j,k) * &
+                  ((scalefac * h(i,j,k)) * (G%areaT(i,j) * G%mask2dT(i,j)))
+      enddo ; enddo
+    enddo
   else
-    do k=1,nz ; do j=js,je ; do i=is,ie
-      tmpForSum(i,j) = tmpForSum(i,j) + &
-                ((scalefac * h(i,j,k)) * (G%areaT(i,j) * G%mask2dT(i,j)))
-    enddo ; enddo ; enddo
+    do concurrent (j=js:je) DO_LOCALITY(local(k))
+      do concurrent (i=is:ie)
+        tmpForSum(i,j) = 0.0
+      enddo
+      do k=1,nz ; do concurrent (i=is:ie)
+        tmpForSum(i,j) = tmpForSum(i,j) + &
+                  ((scalefac * h(i,j,k)) * (G%areaT(i,j) * G%mask2dT(i,j)))
+      enddo ; enddo
+    enddo
   endif
 
   global_mass_int_EFP = reproducing_sum_EFP(tmpForSum, isr, ier, jsr, jer, only_on_PE=on_PE_only)
+  !$omp target exit data map(delete: tmpForSum)
 
 end function global_mass_int_EFP
 
