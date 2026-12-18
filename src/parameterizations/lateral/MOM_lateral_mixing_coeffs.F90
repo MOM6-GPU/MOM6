@@ -537,7 +537,8 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
         cg1_v(i,J) = 0.5 * (CS%cg1(i,j) + CS%cg1(i,j+1))
       enddo
     endif
-    !$omp target update from(cg1_u, cg1_v) if (CS%Res_fn_power_khth /= 2)
+    !$omp target update from(cg1_u, cg1_v) &
+    !$omp&       if ((CS%Res_fn_power_khth /= 2) .and. (CS%Res_fn_power_khth < 100))
 
     if (CS%Res_fn_power_khth >= 100) then
       do concurrent( j=js:je, I=is-1:Ieq ) DO_LOCALITY(local(dx_term))
@@ -548,14 +549,14 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
           CS%Res_fn_u(I,j) = 1.0
         endif
       enddo
-      do J=js-1,Jeq ; do i=is,ie
+      do concurrent( J=js-1:Jeq, i=is:ie ) DO_LOCALITY(local(dx_term))
         dx_term = CS%f2_dx2_v(i,J) + cg1_v(i,J) * CS%beta_dx2_v(i,J)
         if ((CS%Res_coef_khth * cg1_v(i,J))**2 > dx_term) then
           CS%Res_fn_v(i,J) = 0.0
         else
           CS%Res_fn_v(i,J) = 1.0
         endif
-      enddo ; enddo
+      enddo
     elseif (CS%Res_fn_power_khth == 2) then
       do concurrent( j=js:je, I=is-1:Ieq ) DO_LOCALITY(local(dx_term))
         dx_term = CS%f2_dx2_u(I,j) + cg1_u(I,j) * CS%beta_dx2_u(I,j)
@@ -591,9 +592,8 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
             (dx_term + (CS%Res_coef_khth * US%L_T_to_m_s*cg1_v(i,J))**CS%Res_fn_power_khth)
       enddo ; enddo
     endif
-    !$omp target update to(CS%Res_fn_u) &
+    !$omp target update to(CS%Res_fn_u, CS%Res_fn_v) &
     !$omp&       if ((CS%Res_fn_power_khth /= 2) .and. (CS%Res_fn_power_khth < 100))
-    !$omp target update to(CS%Res_fn_v) if (CS%Res_fn_power_khth /= 2)
   endif
 
 
@@ -2320,7 +2320,8 @@ subroutine VarMix_init(Time, G, GV, US, param_file, diag, CS)
     !$omp target update from(CS%f2_dx2_q, CS%beta_dx2_q) &
     !$omp&       if ((CS%Res_fn_power_visc /= 2) .and. (CS%Res_fn_power_visc < 100))
     !$omp target update from(CS%f2_dx2_u, CS%beta_dx2_u, &
-    !$omp&                   CS%f2_dx2_v, CS%beta_dx2_v) if (CS%Res_fn_power_khth /= 2)
+    !$omp&                   CS%f2_dx2_v, CS%beta_dx2_v) &
+    !$omp&       if ((CS%Res_fn_power_khth /= 2) .and. (CS%Res_fn_power_khth < 100))
 
   endif
 
