@@ -541,8 +541,7 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
     jje = jeb-jsb+1 ; iie = ieb-isb+1
 
     call thickness_to_dz(h, tv, dz, G, GV, US, is=isb, ie=ieb, js=jsb, je=jeb, do_offload=.true.)
-    !$omp target update from(dz) &
-    !$omp   if (CS%ML_radiation .or. CS%use_tidal_mixing .or. associated(dd%Kd_Work))
+    !$omp target update from(dz) if (CS%ML_radiation .or. associated(dd%Kd_Work))
 
     ! Set up variables related to the stratification.
     call find_N2(h, tv, T_f, S_f, fluxes, isb, ieb, jsb, jeb, nii, njj, dz, G, GV, US, CS, &
@@ -698,14 +697,10 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
     endif
 
     ! Add the Nikurashin and / or tidal bottom-driven mixing
-    if (CS%use_tidal_mixing) then
-      !$omp target update from(Kd_lay_2d, Kd_int_2d)
-      !$omp target update from(N2_bot, rho_bot, N2_lay, N2_int, TKE_to_Kd, maxTKE)
+    if (CS%use_tidal_mixing) &
       call calculate_tidal_mixing(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, rho_bot, N2_lay, N2_int, &
                                   TKE_to_Kd, maxTKE, G, GV, US, CS%tidal_mixing, &
                                   CS%Kd_max, visc%Kv_slow, Kd_lay_2d, Kd_int_2d, VBF)
-      !$omp target update to(Kd_lay_2d, Kd_int_2d)
-    endif
 
     ! Add diffusivity from internal tides ray tracing
     if (CS%use_int_tides) then
