@@ -1128,7 +1128,6 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
   if (associated(fluxes%seaice_melt)) then ; do concurrent (j=js:je, i=is:ie)
     FW_in(i,j) = FW_in(i,j) + dt * G%areaT(i,j) * fluxes%seaice_melt(i,j)
   enddo ; endif
-  !$omp target update from(FW_in)
 
   do concurrent (j=jsd:jed, i=isd:ied)
     salt_in(i,j) = 0.0 ; heat_in(i,j) = 0.0
@@ -1144,7 +1143,6 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
       heat_in(i,j) = heat_in(i,j) + dt * G%areaT(i,j) * &
                                     fluxes%seaice_melt_heat(i,j)
     enddo ; endif
-    !$omp target update from(heat_in)
 
     ! smg: new code
     ! include heat content from water transport across ocean surface
@@ -1158,6 +1156,8 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
 
     ! smg: old code
     if (associated(fluxes%heat_content_evap)) then
+      ! Only the coupled drivers set heat_content_evap, so this loop is still on the host.
+      !$omp target update from(heat_in)
       do j=js,je ; do i=is,ie
         heat_in(i,j) = heat_in(i,j) + dt * G%areaT(i,j) * &
                        (fluxes%heat_content_evap(i,j) + fluxes%heat_content_lprec(i,j) + &
@@ -1165,16 +1165,17 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
                         fluxes%heat_content_lrunoff(i,j) + fluxes%heat_content_frunoff(i,j) + &
                         fluxes%heat_content_lrunoff_glc(i,j) + fluxes%heat_content_frunoff_glc(i,j))
       enddo ; enddo
+      !$omp target update to(heat_in)
     elseif (associated(tv%TempxPmE)) then
       do concurrent (j=js:je, i=is:ie)
         heat_in(i,j) = heat_in(i,j) + (tv%C_p * G%areaT(i,j)) * tv%TempxPmE(i,j)
       enddo
-      !$omp target update from(heat_in)
     elseif (associated(fluxes%evap)) then
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie)
         heat_in(i,j) = heat_in(i,j) + (tv%C_p * sfc_state%SST(i,j)) * FW_in(i,j)
-      enddo ; enddo
+      enddo
     endif
+    !$omp target update from(heat_in)
 
     ! The following heat sources may or may not be used.
     if (associated(tv%internal_heat)) then
