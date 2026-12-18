@@ -1456,11 +1456,19 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   real, dimension(1,1) :: f2_1     ! Single-column squared Coriolis parameter [T-2 ~> s-2]
   logical, dimension(1,1) :: doc_1 ! Single-column active mask
   integer :: i0, j0, K, nz_c
+  logical :: column_wise ! If true, work on one column at a time, in host code.
 
   ! There is nothing to do in a block without any columns to work on, such as one that is all land.
   if ((iie_blk < 1) .or. (jje_blk < 1) .or. (nzc_max < 1)) return
 
-  if ((CS%niblock == 0) .and. (CS%njblock == 0)) then
+#ifdef __NVCOMPILER_OPENMP_GPU
+  ! The block arrays are on the device, so the host code below would read stale copies of them.
+  column_wise = .false.
+#else
+  column_wise = (CS%niblock /= 0) .or. (CS%njblock /= 0)
+#endif
+
+  if (.not.column_wise) then
     call kappa_shear_subblock(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS, hlay, dz_lay, &
                               I_dz_int, kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, &
                               N2_mean, S2_mean, CS, GV, US, nib, njb, iie_blk, jje_blk, nzc_max)
