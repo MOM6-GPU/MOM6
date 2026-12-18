@@ -1123,7 +1123,10 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
   enddo ; endif
   !$omp target update from(FW_in)
 
-  salt_in(:,:) = 0.0 ; heat_in(:,:) = 0.0
+  do concurrent (j=jsd:jed, i=isd:ied)
+    salt_in(i,j) = 0.0 ; heat_in(i,j) = 0.0
+  enddo
+  !$omp target update from(heat_in)
   if (CS%use_temperature) then
 
     if (associated(fluxes%sw)) then ; do j=js,je ; do i=is,ie
@@ -1182,17 +1185,19 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
 !      heat_in(i,j) = heat_in(i,j) - G%areaT(i,j) * sfc_state%sw_lost(i,j)
 !    enddo ; enddo ; endif
 
+    ! Only the coupled drivers set salt_flux, so this loop is still on the host.
     if (associated(fluxes%salt_flux)) then ; do j=js,je ; do i=is,ie
       ! integrate salt_flux in [R Z T-1 ~> kgSalt m-2 s-1] to give [ppt kg]
       salt_in(i,j) = dt * G%areaT(i,j)*(1000.0*fluxes%salt_flux(i,j))
     enddo ; enddo ; endif
+    !$omp target update to(salt_in) if(associated(fluxes%salt_flux))
   endif
 
   if ((CS%use_temperature) .or. associated(fluxes%lprec) .or. &
       associated(fluxes%evap)) then
     ! The on-PE sums are stored here, but the sums across PEs are deferred to
     ! the next call to write_energy to avoid extra barriers.
-    !$omp target update to(salt_in, heat_in)
+    !$omp target update to(heat_in)
     isr = is - (G%isd-1) ; ier = ie - (G%isd-1) ; jsr = js - (G%jsd-1) ; jer = je - (G%jsd-1)
     FW_in_EFP   = reproducing_sum_EFP(FW_in,   isr, ier, jsr, jer, only_on_PE=.true., &
                                       unscale=US%RZL2_to_kg)
