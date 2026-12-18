@@ -741,8 +741,10 @@ subroutine calculate_tidal_mixing(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rho_
 
   if (CS%Int_tide_dissipation .or. CS%Lee_wave_dissipation .or. CS%Lowmode_itidal_dissipation) then
     if (CS%use_CVMix_tidal) then
+      !$omp target update from(Kv) if (associated(Kv))
       call calculate_CVMix_tidal(dz, jsb, jeb, isb, ieb, nii, njj, N2_int, G, GV, US, CS, Kv, &
                                  Kd_lay=Kd_lay, Kd_int=Kd_int)
+      !$omp target update to(Kv) if (associated(Kv))
     else
       call add_int_tide_diffusivity(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rho_bot, N2_lay, TKE_to_Kd, max_TKE, &
                                     G, GV, US, CS, Kd_max, Kd_lay, Kd_int, VBF)

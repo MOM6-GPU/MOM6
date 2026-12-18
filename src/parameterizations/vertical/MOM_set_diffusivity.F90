@@ -700,6 +700,7 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
     ! Add the Nikurashin and / or tidal bottom-driven mixing
     if (CS%use_tidal_mixing) then
       !$omp target update from(Kd_lay_2d, Kd_int_2d)
+      !$omp target update from(N2_bot, rho_bot, N2_lay, N2_int, TKE_to_Kd, maxTKE)
       call calculate_tidal_mixing(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, rho_bot, N2_lay, N2_int, &
                                   TKE_to_Kd, maxTKE, G, GV, US, CS%tidal_mixing, &
                                   CS%Kd_max, visc%Kv_slow, Kd_lay_2d, Kd_int_2d, VBF)
@@ -1078,9 +1079,6 @@ subroutine find_TKE_to_Kd(h, tv, dRho_int, N2_lay, isb, ieb, jsb, jeb, nii, njj,
   integer, dimension(2,2) :: EOSdom ! The computational domain for the equation of state
   integer :: i, j, k, nz, i_rem, kmb, kb_min, ii, jj, iie, jje
 
-  !$omp target enter data map(alloc: htot, mFkb, p_ref, Rcv_kmb, p_0, do_i, ds_dsp1, dsp1_ds, &
-  !$omp   rho_0, maxEnt)
-
   nz = GV%ke
   iie = ieb-isb+1 ; jje = jeb-jsb+1
   I_dt      = 1.0 / dt
@@ -1111,6 +1109,9 @@ subroutine find_TKE_to_Kd(h, tv, dRho_int, N2_lay, isb, ieb, jsb, jeb, nii, njj,
     enddo
     return
   endif
+
+  !$omp target enter data map(alloc: htot, mFkb, p_ref, Rcv_kmb, p_0, do_i, ds_dsp1, dsp1_ds, &
+  !$omp   rho_0, maxEnt)
 
   ! Determine kb - the index of the shallowest active interior layer.
   if (CS%bulkmixedlayer) then
