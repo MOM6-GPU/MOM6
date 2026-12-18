@@ -622,6 +622,7 @@ subroutine write_energy(u, v, h, tv, day, n, G, GV, US, CS, tracer_CSp, dt_forci
     num_nc_fields = num_nc_fields + nTr_stocks
   endif
 
+  !$omp target enter data map(to: tv%S, tv%T) if(CS%use_temperature)
   if (CS%use_temperature .and. CS%write_stocks) then
     call array_global_min_max(tv%T, G, nz, T_min, T_max, &
                               T_min_x, T_min_y, T_min_z, T_max_x, T_max_y, T_max_z, unscale=US%C_to_degC)
@@ -782,7 +783,6 @@ subroutine write_energy(u, v, h, tv, day, n, G, GV, US, CS, tracer_CSp, dt_forci
 
   ! Use reproducing sums to do global integrals relate to the heat, salinity and water budgets.
   if (CS%use_temperature) then
-    !$omp target enter data map(to:tv%S, tv%T)
     do concurrent (j=js:je, i=is:ie) DO_LOCALITY(local(k))
       Salt_int(i,j) = 0.0 ; Temp_int(i,j) = 0.0
       do k=1,nz
