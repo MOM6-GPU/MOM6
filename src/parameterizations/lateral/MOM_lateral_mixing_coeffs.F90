@@ -540,14 +540,14 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
     !$omp target update from(cg1_u, cg1_v) if (CS%Res_fn_power_khth /= 2)
 
     if (CS%Res_fn_power_khth >= 100) then
-      do j=js,je ; do I=is-1,Ieq
+      do concurrent( j=js:je, I=is-1:Ieq ) DO_LOCALITY(local(dx_term))
         dx_term = CS%f2_dx2_u(I,j) + cg1_u(I,j) * CS%beta_dx2_u(I,j)
         if ((CS%Res_coef_khth * cg1_u(I,j))**2 > dx_term) then
           CS%Res_fn_u(I,j) = 0.0
         else
           CS%Res_fn_u(I,j) = 1.0
         endif
-      enddo ; enddo
+      enddo
       do J=js-1,Jeq ; do i=is,ie
         dx_term = CS%f2_dx2_v(i,J) + cg1_v(i,J) * CS%beta_dx2_v(i,J)
         if ((CS%Res_coef_khth * cg1_v(i,J))**2 > dx_term) then
@@ -591,7 +591,9 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
             (dx_term + (CS%Res_coef_khth * US%L_T_to_m_s*cg1_v(i,J))**CS%Res_fn_power_khth)
       enddo ; enddo
     endif
-    !$omp target update to(CS%Res_fn_u, CS%Res_fn_v) if (CS%Res_fn_power_khth /= 2)
+    !$omp target update to(CS%Res_fn_u) &
+    !$omp&       if ((CS%Res_fn_power_khth /= 2) .and. (CS%Res_fn_power_khth < 100))
+    !$omp target update to(CS%Res_fn_v) if (CS%Res_fn_power_khth /= 2)
   endif
 
 
