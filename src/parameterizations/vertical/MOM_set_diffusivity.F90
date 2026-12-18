@@ -475,7 +475,6 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
         do concurrent (K=1:nz+1, j=jsd:jed, i=isd:ied)
           visc%Kv_shear(i,j,K) = 0.0 ! needed for other parameterizations
         enddo
-        !$omp target update from(visc%Kv_shear)
       endif
       if (CS%debug) then
         call hchksum(visc%Kd_shear, "after calc_KS_vert visc%Kd_shear", G%HI, unscale=GV%HZ_T_to_m2_s)
@@ -515,7 +514,6 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
     do concurrent (K=1:nz+1, j=jsd:jed, i=isd:ied)
       visc%Kv_shear(i,j,K) = 0.0 ! needed if calculate_kappa_shear is not enabled
     enddo
-    !$omp target update from(visc%Kv_shear)
   endif
 
   !$omp target enter data &
