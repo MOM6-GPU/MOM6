@@ -1610,7 +1610,7 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
 
   if (CS%use_particles .and. CS%do_dynamics .and. CS%use_uh_particles .and. &
       CS%uh_particles_bug) then
-    !$omp target update to(h, CS%uhtr, CS%vhtr)
+    !$omp target update from(h, CS%uhtr, CS%vhtr)
     ! Run particles using thickness-weighted velocity
     call particles_run(CS%particles, Time_local, CS%uhtr, CS%vhtr, CS%h, &
                        CS%tv, CS%t_dyn_rel_adv, CS%use_uh_particles)
