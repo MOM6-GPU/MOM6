@@ -2301,6 +2301,8 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
         if (associated(visc%h_ML)) visc%h_ML(:,:) = h_MLD(:,:)
         if (associated(visc%MLD)) visc%MLD(:,:) = BLD(:,:)
       endif
+      ! bulkmixedlayer changes h on the host, but set_diffusivity uses it on the device.
+      !$omp target update to(h)
 
       !  Keep salinity from falling below a small but positive threshold.
       !  This constraint is needed for SIS1 ice model, which can extract
