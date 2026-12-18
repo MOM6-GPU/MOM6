@@ -901,9 +901,6 @@ subroutine mixedlayer_restrat_Bodner(CS, G, GV, US, h, uhtr, vhtr, tv, forces, d
   g_Rho0 = GV%H_to_Z * GV%g_Earth / GV%Rho0
   h_neglect = GV%H_subroundoff
 
-  covTS(:) = 0.0 ! Might be in tv% in the future. Not implemented for the time being.
-  varS(:) = 0.0  ! Ditto.
-
   ! This value is roughly (pi / (the age of the universe) )^2.
   absurdly_small_freq2 = 1e-34*US%T_to_s**2
 
@@ -1097,9 +1094,6 @@ subroutine mixedlayer_restrat_Bodner(CS, G, GV, US, h, uhtr, vhtr, tv, forces, d
   ! Calculate the average density in the "mixed layer".
   ! Notice we use p=0 (sigma_0) since horizontal differences of vertical averages of
   ! in-situ density would contain the MLD gradient (through the pressure dependence).
-  p0(:) = 0.0
-  EOSdom(:) = EOS_domain(G%HI, halo=1)
-
   if ((GV%Boussinesq .or. GV%semi_Boussinesq) .and. .not.CS%use_Stanley_ML) then
     ! Walk the mixed layer in tiles of niblock columns by njblock rows by nkblock layers: evaluate
     ! the density for a tile, then integrate it.  The columns are independent of one another, so
@@ -1188,6 +1182,10 @@ subroutine mixedlayer_restrat_Bodner(CS, G, GV, US, h, uhtr, vhtr, tv, forces, d
   else
     ! The Stanley and non-Boussinesq variants of the equation of state have no array-of-columns
     ! interface to block over, so they retain the original row-at-a-time form on the host.
+    p0(:) = 0.0
+    EOSdom(:) = EOS_domain(G%HI, halo=1)
+    covTS(:) = 0.0 ! Might be in tv% in the future. Not implemented for the time being.
+    varS(:) = 0.0  ! Ditto.
     !$OMP parallel do default(shared) &
     !$OMP   private(i, k, keep_going, line_is_empty, dh, rho_ml, SpV_ml, Rml_int, SpV_int)
     do j=js-1,je+1

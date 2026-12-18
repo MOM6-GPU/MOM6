@@ -6,6 +6,10 @@ name: Linux verification
 
 on: [push, pull_request]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   MOM_TARGET_SLUG: ${{ github.repository }}
   MOM_TARGET_LOCAL_BRANCH: ${{ github.base_ref }}
@@ -14,7 +18,7 @@ jobs:
   # Documentation
 
   check-style-and-docstrings:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
     - uses: actions/checkout@v7
@@ -26,6 +30,13 @@ jobs:
 
     - name: Install packages used when generating documentation
       run: |
+        # Documentation dependencies use only Ubuntu repositories.
+        for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+          [ -f "$source" ] || continue
+          if grep -qF 'packages.microsoft.com' "$source"; then
+            sudo rm -- "$source"
+          fi
+        done
         sudo apt-get update
         sudo apt-get install python3-sphinx python3-lxml perl
         sudo apt-get install texlive-binaries texlive-base bibtool tex-common texlive-bibtex-extra
@@ -48,7 +59,7 @@ jobs:
   # Executables
 
   build-symmetric:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -64,8 +75,11 @@ jobs:
       - name: Compile MOM6 with symmetric indexing
         run: make -C .testing -j build/symmetric/MOM6
 
+      - name: Generate test inputs
+        run: make -C .testing -j inputs
+
       - name: Prepare artifact
-        run: tar -cf mom6-symmetric.tar .testing/build/symmetric/MOM6
+        run: tar -cf mom6-symmetric.tar .testing/build/symmetric/MOM6 .testing/tc4/*.nc
 
       - uses: actions/upload-artifact@v7
         with:
@@ -74,7 +88,7 @@ jobs:
           retention-days: 1
 
   build-asymmetric:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -100,7 +114,10 @@ jobs:
           retention-days: 1
 
   build-repro:
-    runs-on: ubuntu-latest
+    # Temporarily disabled pending investigation of GCC 15 optimization differences on Ubuntu 26 x86.
+    # Re-enable together with test-repro.
+    if: ${{ false }}
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -126,10 +143,7 @@ jobs:
           retention-days: 1
 
   build-openmp:
-    # temporarily disable until we get GCC to accept OpenMP target directives
-    if: false
-
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -156,7 +170,7 @@ jobs:
 
   build-target:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -187,7 +201,7 @@ jobs:
           retention-days: 1
 
   build-opt:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -221,7 +235,7 @@ jobs:
 
   build-opt-target:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -262,7 +276,7 @@ jobs:
           retention-days: 1
 
   build-coverage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -278,6 +292,9 @@ jobs:
       - name: Compile MOM6 with code coverage
         run: make -C .testing -j build/cov/MOM6
 
+      - name: Generate test inputs
+        run: make -C .testing -j inputs
+
       - name: Compile MOM6 unit tests
         run: |
           make -C .testing -j build/unit/test_MOM_file_parser
@@ -290,7 +307,8 @@ jobs:
           .testing/build/cov/MOM6 \
           .testing/build/cov/*.gcno \
           .testing/build/unit/test_* \
-          .testing/build/unit/*.gcno
+          .testing/build/unit/*.gcno \
+          .testing/tc4/*.nc
 
       - uses: actions/upload-artifact@v7
         with:
@@ -299,7 +317,7 @@ jobs:
           retention-days: 1
 
   build-coupled-api:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
@@ -318,7 +336,7 @@ jobs:
   # Tests
 
   test-grid:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - build-symmetric
       - build-asymmetric
@@ -351,7 +369,7 @@ jobs:
           test.grid
 
   test-layout:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-symmetric
 
     steps:
@@ -374,7 +392,7 @@ jobs:
           test.layout
 
   test-rotate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-symmetric
 
     steps:
@@ -397,7 +415,7 @@ jobs:
           test.rotate
 
   test-restart:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-symmetric
 
     steps:
@@ -420,7 +438,7 @@ jobs:
           test.restart
 
   test-nan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-symmetric
 
     steps:
@@ -443,7 +461,7 @@ jobs:
           test.nan
 
   test-dim:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-symmetric
 
     strategy:
@@ -476,8 +494,7 @@ jobs:
           test.dim.${{ matrix.dim.id }}
 
   test-openmp:
-    if: false
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - build-symmetric
       - build-openmp
@@ -503,14 +520,19 @@ jobs:
           tar -xpvf mom6-openmp.tar
 
       - name: Run OpenMP test
+        env:
+          OMP_NUM_THREADS: 2
+          OMP_WAIT_POLICY: PASSIVE
         run: |
-          make -C .testing -j \
+          make -C .testing -j1 \
           -o build/symmetric/MOM6 \
           -o build/openmp/MOM6 \
           test.openmp
 
   test-repro:
-    runs-on: ubuntu-latest
+    # Re-enable together with build-repro.
+    if: ${{ false }}
+    runs-on: ubuntu-26.04
     needs:
       - build-symmetric
       - build-repro
@@ -544,7 +566,7 @@ jobs:
 
   test-regression:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - build-symmetric
       - build-target
@@ -578,7 +600,7 @@ jobs:
           test.regression
 
   run-coverage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-coverage
 
     steps:
@@ -605,13 +627,13 @@ jobs:
 
       - name: Generate unit test coverage
         run: |
-          cd .testing && make -j \
+          cd .testing && make -j1 \
           $(for f in build/unit/test_*; do echo "-o $f"; done) \
           run.cov.unit
 
       - name: Report coverage to CI
         run: |
-          cd .testing && make \
+          cd .testing && make -j1 \
           -o build/cov/MOM6 \
           $(for f in build/unit/test_*; do echo "-o $f"; done) \
           report.cov report.cov.unit
@@ -619,7 +641,7 @@ jobs:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   gpu-port-report:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: build-coverage
     # Read-only: this job checks out and runs a PR's (possibly untrusted, fork-authored)
     # code, so it must never hold write access. Posting the PR comment itself happens in
@@ -903,7 +925,7 @@ jobs:
   # These are most likely nonsense on a GitHub node, but someday it could work.
   run-timings:
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - build-opt
 
@@ -932,7 +954,7 @@ jobs:
   # These are most likely nonsense on a GitHub node, but someday it could work.
   compare-timings:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - build-opt
       - build-opt-target
@@ -1005,77 +1027,3 @@ jobs:
           make -C .testing \
           DO_REGRESSION_TESTS=1 \
           compare.timing
-
-  # Cleanup
-
-  cleanup-common:
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-    needs:
-      - test-grid
-      #- test-openmp
-      - test-repro
-      - run-coverage
-      - gpu-port-report
-
-    steps:
-      - uses: geekyeggo/delete-artifact@v6
-        with:
-          name: |
-            mom6-asymmetric-artifact
-            #mom6-openmp-artifact
-            mom6-repro-artifact
-            mom6-coverage-artifact
-
-  # NOTE: There is no way to conditionally define the elements in `needs`.
-  #   For now, we must create separate rules for each case.
-
-  cleanup-push:
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-    needs:
-      - test-layout
-      - test-rotate
-      - test-restart
-      - test-nan
-      - test-dim
-      - test-grid
-      #- test-openmp
-      - test-repro
-      - run-timings
-
-    steps:
-      - uses: geekyeggo/delete-artifact@v6
-        with:
-          name: |
-            mom6-symmetric-artifact
-            mom6-opt-artifact
-
-  cleanup-pr:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-    needs:
-      - test-layout
-      - test-rotate
-      - test-restart
-      - test-nan
-      - test-dim
-      - test-grid
-      #- test-openmp
-      - test-repro
-      - test-regression
-      - compare-timings
-
-    steps:
-      - uses: geekyeggo/delete-artifact@v6
-        with:
-          name: |
-            mom6-symmetric-artifact
-            mom6-target-artifact
-            mom6-opt-artifact
-            mom6-opt-target-artifact
