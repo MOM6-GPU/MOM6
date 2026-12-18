@@ -740,8 +740,9 @@ subroutine neutral_diffusion(G, GV, h, Coef_x, Coef_y, dt, Reg, US, CS)
     if (tracer%id_dfxy_conc > 0 .or. tracer%id_dfxy_cont > 0 .or. tracer%id_dfxy_cont_2d > 0 .or. &
         tracer%id_dfx_2d > 0 .or. tracer%id_dfy_2d > 0) then
       Idt = 1.0 / dt
-      tendency(:,:,:)  = 0.0
-      !$omp target update to(tendency)
+      do concurrent (k=1:GV%ke, j=G%jsd:G%jed, i=G%isd:G%ied)
+        tendency(i,j,k) = 0.0
+      enddo
     endif
 
     do concurrent (k=1:CS%nsurf-1, j=G%jsd:G%jed, i=G%isdB:G%iedB)
@@ -3736,6 +3737,8 @@ subroutine neutral_flux_divergence(G, GV, h, Coef_x, Coef_y, nsurf, uKoL, uKoR, 
 
   if (vert_struct) then
     !$omp target update from(uKoL, uKoR, vKoL, vKoR, uFlx, vFlx, T)
+    ! tendency is zeroed on the device, and this loop only writes it at ocean points.
+    !$omp target update from(tendency) if(do_tend)
     do jsb=G%jsc,G%jec,njj ; do isb=G%isc,G%iec,nii
       ieb = min(isb + nii - 1, G%iec)
       jeb = min(jsb + njj - 1, G%jec)
