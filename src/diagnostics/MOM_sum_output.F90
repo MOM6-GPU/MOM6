@@ -1090,13 +1090,17 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
     heat_in_EFP      ! The total heat added by boundary fluxes, integrated
                      ! over a time step and summed over space [J].
 
-  integer :: i, j, is, ie, js, je, isr, ier, jsr, jer
+  integer :: i, j, is, ie, js, je, isd, ied, jsd, jed, isr, ier, jsr, jer
 
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+  isd = G%isd ; ied = G%ied ; jsd = G%jsd ; jed = G%jed
 
   !$omp target enter data map(alloc: FW_in, salt_in, heat_in)
 
-  FW_in(:,:) = 0.0
+  do concurrent (j=jsd:jed, i=isd:ied)
+    FW_in(i,j) = 0.0
+  enddo
+  !$omp target update from(FW_in)
   if (associated(fluxes%evap)) then
     if (associated(fluxes%lprec) .and. associated(fluxes%fprec)) then
       do j=js,je ; do i=is,ie
