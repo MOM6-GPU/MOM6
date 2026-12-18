@@ -586,7 +586,7 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
 
     ! Double-diffusion (old method)
     if (CS%double_diffusion) then
-      !$omp target update from(Kd_lay_2d, T_f, S_f)
+      !$omp target update from(Kd_lay_2d)
       call double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV, US, CS, KT_extra, KS_extra)
       ! One of Kd_extra_T and Kd_extra_S is always 0. Kd_extra_S is positive for salt fingering.
       ! Kd_extra_T is positive for double diffusive convection.
@@ -1596,32 +1596,40 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
   iie = ieb-isb+1 ; jje = jeb-jsb+1
 
   if (associated(tv%eqn_of_state)) then
-    do jj=1,jje ; do ii=1,iie
+    !$omp target enter data map(alloc: dRho_dT, dRho_dS, pres, Temp_int, Salin_int, alpha_dT_int, beta_dS_int)
+    do concurrent (jj=1:jje, ii=1:iie)
       pres(ii,jj,1) = 0.0
-    enddo ; enddo
+    enddo
     if (associated(tv%p_surf)) then
-      do jj=1,jje ; do ii=1,iie
+      do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i,j))
         j = jsb+jj-1 ; i = isb+ii-1
         pres(ii,jj,1) = tv%p_surf(i,j)
-      enddo ; enddo
+      enddo
     endif
     EOSdom(1,1) = 1 ; EOSdom(1,2) = iie
     EOSdom(2,1) = 1 ; EOSdom(2,2) = jje
     EOSdom(3,1) = 2 ; EOSdom(3,2) = nz
-    do K=2,nz ; do jj=1,jje ; do ii=1,iie
+    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+      do K=2,nz ; do concurrent (ii=1:iie) DO_LOCALITY(local(i,j))
+        j = jsb+jj-1 ; i = isb+ii-1
+        pres(ii,jj,K) = pres(ii,jj,K-1) + (GV%g_Earth*GV%H_to_RZ)*h(i,j,k-1)
+      enddo ; enddo
+    enddo
+    do concurrent (K=2:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i,j))
       j = jsb+jj-1 ; i = isb+ii-1
-      pres(ii,jj,K) = pres(ii,jj,K-1) + (GV%g_Earth*GV%H_to_RZ)*h(i,j,k-1)
       Temp_Int(ii,jj,K) = 0.5 * (T_f(i,j,k-1) + T_f(i,j,k))
       Salin_Int(ii,jj,K) = 0.5 * (S_f(i,j,k-1) + S_f(i,j,k))
-    enddo ; enddo ; enddo
+    enddo
     call calculate_density_derivs(Temp_int, Salin_int, pres, dRho_dT, dRho_dS, &
                                   tv%eqn_of_state, EOSdom)
-    do K=2,nz ; do jj=1,jje ; do ii=1,iie
+    do concurrent (K=2:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i,j))
       j = jsb+jj-1 ; i = isb+ii-1
       alpha_dT_int(ii,jj,K) = -1.0*dRho_dT(ii,jj,K) * (T_f(i,j,k-1) - T_f(i,j,k))
       beta_dS_int(ii,jj,K)  = dRho_dS(ii,jj,K) * (S_f(i,j,k-1) - S_f(i,j,k))
-    enddo ; enddo ; enddo
+    enddo
+    !$omp target update from(alpha_dT_int, beta_dS_int)
 
+    ! The diffusivities stay on the host for now: ifx 2025+ miscompiles calls in vectorized do concurrent loops.
     do jj=1,jje ; do ii=1,iie
       Kd_T_dd(ii,jj,1) = 0.0 ; Kd_S_dd(ii,jj,1) = 0.0
       Kd_T_dd(ii,jj,nz+1) = 0.0 ; Kd_S_dd(ii,jj,nz+1) = 0.0
@@ -1649,6 +1657,7 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
         endif
       enddo ; enddo
     enddo
+    !$omp target exit data map(delete: dRho_dT, dRho_dS, pres, Temp_int, Salin_int, alpha_dT_int, beta_dS_int)
   endif
 
 end subroutine double_diffusion
