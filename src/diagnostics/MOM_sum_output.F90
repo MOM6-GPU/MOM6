@@ -1096,23 +1096,27 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
   isd = G%isd ; ied = G%ied ; jsd = G%jsd ; jed = G%jed
 
   !$omp target enter data map(alloc: FW_in, salt_in, heat_in)
+  !$omp target enter data map(to: fluxes)
+  !$omp target enter data map(to: fluxes%evap, fluxes%lprec, fluxes%fprec, fluxes%vprec, &
+  !$omp                           fluxes%lrunoff, fluxes%frunoff, fluxes%lrunoff_glc, fluxes%frunoff_glc) &
+  !$omp   if(associated(fluxes%evap) .and. associated(fluxes%lprec) .and. associated(fluxes%fprec))
 
   do concurrent (j=jsd:jed, i=isd:ied)
     FW_in(i,j) = 0.0
   enddo
-  !$omp target update from(FW_in)
   if (associated(fluxes%evap)) then
     if (associated(fluxes%lprec) .and. associated(fluxes%fprec)) then
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie)
         FW_in(i,j) = dt*G%areaT(i,j)*(fluxes%evap(i,j) + &
             (((fluxes%lprec(i,j) + fluxes%vprec(i,j)) + (fluxes%lrunoff(i,j) + fluxes%lrunoff_glc(i,j))) + &
               (fluxes%fprec(i,j) + (fluxes%frunoff(i,j) + fluxes%frunoff_glc(i,j)))))
-      enddo ; enddo
+      enddo
     else
       call MOM_error(WARNING, &
         "accumulate_net_input called with associated evap field, but no precip field.")
     endif
   endif
+  !$omp target update from(FW_in)
 
   if (associated(fluxes%seaice_melt)) then ; do j=js,je ; do i=is,ie
     FW_in(i,j) = FW_in(i,j) + dt * G%areaT(i,j) * fluxes%seaice_melt(i,j)
@@ -1201,6 +1205,10 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
     CS%net_heat_in_EFP    = CS%net_heat_in_EFP    + heat_in_EFP
   endif
 
+  !$omp target exit data map(release: fluxes%evap, fluxes%lprec, fluxes%fprec, fluxes%vprec, &
+  !$omp                              fluxes%lrunoff, fluxes%frunoff, fluxes%lrunoff_glc, fluxes%frunoff_glc) &
+  !$omp   if(associated(fluxes%evap) .and. associated(fluxes%lprec) .and. associated(fluxes%fprec))
+  !$omp target exit data map(release: fluxes)
   !$omp target exit data map(delete: FW_in, salt_in, heat_in)
 
 end subroutine accumulate_net_input
