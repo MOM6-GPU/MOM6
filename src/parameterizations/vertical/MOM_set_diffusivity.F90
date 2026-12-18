@@ -471,8 +471,12 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
                                    visc%TKE_turb, visc%Kv_shear_Bu, dt, G, GV, US, CS%kappaShear_CSp)
       !$omp target update from(visc%Kv_shear_Bu) if (associated(visc%Kv_shear_Bu))
       !$omp target update from(visc%Kd_shear, visc%TKE_turb)
-      ! TODO: tile/port whole-domain Kv_shear initialization.
-      if (associated(visc%Kv_shear)) visc%Kv_shear(:,:,:) = 0.0 ! needed for other parameterizations
+      if (associated(visc%Kv_shear)) then
+        do concurrent (K=1:nz+1, j=jsd:jed, i=isd:ied)
+          visc%Kv_shear(i,j,K) = 0.0 ! needed for other parameterizations
+        enddo
+        !$omp target update from(visc%Kv_shear)
+      endif
       if (CS%debug) then
         call hchksum(visc%Kd_shear, "after calc_KS_vert visc%Kd_shear", G%HI, unscale=GV%HZ_T_to_m2_s)
         call Bchksum(visc%Kv_shear_Bu, "after calc_KS_vert visc%Kv_shear_Bu", G%HI, unscale=GV%HZ_T_to_m2_s)

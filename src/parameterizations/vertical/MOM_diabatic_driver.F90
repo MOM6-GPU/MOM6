@@ -1074,8 +1074,7 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
     if (associated(visc%MLD)) visc%MLD(:,:) = BLD(:,:)
     if (CS%MLD_param_ePBL) visc%h_ML_param = visc%h_ML
     if (associated(visc%sfc_buoy_flx)) visc%sfc_buoy_flx(:,:) = SkinBuoyFlux(:,:)
-    ! After vertex kappa_shear, set_diffusivity zeroes visc%Kv_shear on the host, so its device copy
-    ! is stale here.
+    ! KPP and CVMix convection change visc%Kv_shear on the host.
     !$omp target update to(Kd_ePBL, visc%Kv_shear)
 
     ! Find the vertical distances across layers, which may have been modified by the net surface flux
