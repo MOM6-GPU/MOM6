@@ -1573,12 +1573,14 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
                             intent(out) :: Kd_S_dd !< Interface double diffusion diapycnal
                                                !! diffusivity for saln [H Z T-1 ~> m2 s-1 or kg m-1 s-1]
 
-  real, dimension(nii,njj) :: &
+  real, dimension(nii,njj,SZK_(GV)+1) :: &
     dRho_dT,  &    ! partial derivatives of density with respect to temperature [R C-1 ~> kg m-3 degC-1]
     dRho_dS,  &    ! partial derivatives of density with respect to salinity [R S-1 ~> kg m-3 ppt-1]
     pres,     &    ! pressure at each interface [R L2 T-2 ~> Pa]
     Temp_int, &    ! temperature at interfaces [C ~> degC]
-    Salin_int      ! Salinity at interfaces [S ~> ppt]
+    Salin_int, &   ! Salinity at interfaces [S ~> ppt]
+    alpha_dT_int, & ! density difference between layers due to temp diffs [R ~> kg m-3]
+    beta_dS_int    ! density difference between layers due to saln diffs [R ~> kg m-3]
 
   real ::  alpha_dT ! density difference between layers due to temp diffs [R ~> kg m-3]
   real ::  beta_dS  ! density difference between layers due to saln diffs [R ~> kg m-3]
@@ -1588,38 +1590,46 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
   real :: Kd_dd   ! The dominant double diffusive diffusivity [H Z T-1 ~> m2 s-1 or kg m-1 s-1]
   real :: prandtl ! flux ratio for diffusive convection regime [nondim]
 
-  integer, dimension(2,2) :: EOSdom ! The computational domain for the equation of state
+  integer, dimension(3,2) :: EOSdom ! The computational domain for the equation of state
   integer :: i, j, k, ii, jj, iie, jje, nz
   nz = GV%ke
   iie = ieb-isb+1 ; jje = jeb-jsb+1
 
   if (associated(tv%eqn_of_state)) then
     do jj=1,jje ; do ii=1,iie
-      pres(ii,jj) = 0.0 ; Kd_T_dd(ii,jj,1) = 0.0 ; Kd_S_dd(ii,jj,1) = 0.0
-      Kd_T_dd(ii,jj,nz+1) = 0.0 ; Kd_S_dd(ii,jj,nz+1) = 0.0
+      pres(ii,jj,1) = 0.0
     enddo ; enddo
     if (associated(tv%p_surf)) then
       do jj=1,jje ; do ii=1,iie
         j = jsb+jj-1 ; i = isb+ii-1
-        pres(ii,jj) = tv%p_surf(i,j)
+        pres(ii,jj,1) = tv%p_surf(i,j)
       enddo ; enddo
     endif
     EOSdom(1,1) = 1 ; EOSdom(1,2) = iie
     EOSdom(2,1) = 1 ; EOSdom(2,2) = jje
+    EOSdom(3,1) = 2 ; EOSdom(3,2) = nz
+    do K=2,nz ; do jj=1,jje ; do ii=1,iie
+      j = jsb+jj-1 ; i = isb+ii-1
+      pres(ii,jj,K) = pres(ii,jj,K-1) + (GV%g_Earth*GV%H_to_RZ)*h(i,j,k-1)
+      Temp_Int(ii,jj,K) = 0.5 * (T_f(i,j,k-1) + T_f(i,j,k))
+      Salin_Int(ii,jj,K) = 0.5 * (S_f(i,j,k-1) + S_f(i,j,k))
+    enddo ; enddo ; enddo
+    call calculate_density_derivs(Temp_int, Salin_int, pres, dRho_dT, dRho_dS, &
+                                  tv%eqn_of_state, EOSdom)
+    do K=2,nz ; do jj=1,jje ; do ii=1,iie
+      j = jsb+jj-1 ; i = isb+ii-1
+      alpha_dT_int(ii,jj,K) = -1.0*dRho_dT(ii,jj,K) * (T_f(i,j,k-1) - T_f(i,j,k))
+      beta_dS_int(ii,jj,K)  = dRho_dS(ii,jj,K) * (S_f(i,j,k-1) - S_f(i,j,k))
+    enddo ; enddo ; enddo
+
+    do jj=1,jje ; do ii=1,iie
+      Kd_T_dd(ii,jj,1) = 0.0 ; Kd_S_dd(ii,jj,1) = 0.0
+      Kd_T_dd(ii,jj,nz+1) = 0.0 ; Kd_S_dd(ii,jj,nz+1) = 0.0
+    enddo ; enddo
     do K=2,nz
       do jj=1,jje ; do ii=1,iie
-        j = jsb+jj-1 ; i = isb+ii-1
-        pres(ii,jj) = pres(ii,jj) + (GV%g_Earth*GV%H_to_RZ)*h(i,j,k-1)
-        Temp_Int(ii,jj) = 0.5 * (T_f(i,j,k-1) + T_f(i,j,k))
-        Salin_Int(ii,jj) = 0.5 * (S_f(i,j,k-1) + S_f(i,j,k))
-      enddo ; enddo
-      call calculate_density_derivs(Temp_int, Salin_int, pres, dRho_dT, dRho_dS, &
-                                    tv%eqn_of_state, EOSdom)
-
-      do jj=1,jje ; do ii=1,iie
-        j = jsb+jj-1 ; i = isb+ii-1
-        alpha_dT = -1.0*dRho_dT(ii,jj) * (T_f(i,j,k-1) - T_f(i,j,k))
-        beta_dS  = dRho_dS(ii,jj) * (S_f(i,j,k-1) - S_f(i,j,k))
+        alpha_dT = alpha_dT_int(ii,jj,K)
+        beta_dS  = beta_dS_int(ii,jj,K)
 
         if ((alpha_dT > beta_dS) .and. (beta_dS > 0.0)) then  ! salt finger case
           Rrho = min(alpha_dT / beta_dS, CS%Max_Rrho_salt_fingers)
