@@ -46,7 +46,7 @@ use MOM_EOS,              only : EOS_type
 use MOM_remapping,        only : remapping_CS, initialize_remapping, remapping_core_h
 use MOM_remapping,        only : interpolate_column, reintegrate_column, remapping_block_supported
 use MOM_remapping,        only : remapping_core_h_block, intersect_src_tgt_grids_block
-use MOM_remapping,        only : reintegrate_column_block
+use MOM_remapping,        only : reintegrate_column_block, trim_block_to_mask
 use MOM_regridding,       only : regridding_CS, initialize_regridding, end_regridding
 use MOM_regridding,       only : set_regrid_params, get_regrid_size
 use MOM_regridding,       only : getCoordinateInterfaces, set_h_neglect, set_dz_neglect
@@ -463,7 +463,7 @@ subroutine diag_remap_update_block(remap_cs, G, GV, h, T, S, eqn_of_state, botto
   logical, allocatable :: do_ij(:,:) ! True for the ocean columns of the block
   logical :: is_rho     ! True for the RHO coordinate, and false for ZSTAR
   logical :: not_found  ! An error flag from build_rho_block
-  integer :: nii, njj, nz, nzt, is, ie, js, je, isb, ieb, jsb, jeb, iie, jje, i, j, k, ii, jj
+  integer :: nii, njj, nz, nzt, is, ie, js, je, isb0, isb, ieb, jsb, jeb, iie, jje, i, j, k, ii, jj
 
   is = G%isc-1 ; ie = G%iec+1 ; js = G%jsc-1 ; je = G%jec+1
   nz = GV%ke ; nzt = remap_cs%nz
@@ -482,8 +482,10 @@ subroutine diag_remap_update_block(remap_cs, G, GV, h, T, S, eqn_of_state, botto
     h_target(i,j,k) = 0.0
   enddo
 
-  do jsb=js,je,njj ; do isb=is,ie,nii
-    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+  do jsb=js,je,njj ; do isb0=is,ie,nii
+    isb = isb0 ; ieb = min(isb0 + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    call trim_block_to_mask(G%isd, G%jsd, G%mask2dT, jsb, jeb, isb, ieb)
+    if (isb > ieb) cycle
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
     do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
@@ -770,7 +772,7 @@ subroutine do_remap_block(remap_cs, G, GV, US, isdf, jsdf, h, h_target, OBC_u, O
   logical :: bad         ! True if the grid intersection failed
   integer :: nz_src, nz_dest        ! The number of layers on the native and remapped grids
   integer :: is, ie, js, je         ! The range of points of the field that are remapped
-  integer :: nii, njj, isb, ieb, jsb, jeb, iie, jje, ii, jj
+  integer :: nii, njj, isb0, isb, ieb, jsb, jeb, iie, jje, ii, jj
   integer :: i, j, k                ! Grid index
 
   nz_src = size(field,3)
@@ -810,8 +812,10 @@ subroutine do_remap_block(remap_cs, G, GV, US, isdf, jsdf, h, h_target, OBC_u, O
     remapped_field(i,j,k) = 0.
   enddo
 
-  do jsb=js,je,njj ; do isb=is,ie,nii
-    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+  do jsb=js,je,njj ; do isb0=is,ie,nii
+    isb = isb0 ; ieb = min(isb0 + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    if (present(mask)) call trim_block_to_mask(isdf, jsdf, mask, jsb, jeb, isb, ieb)
+    if (isb > ieb) cycle
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
     if (present(mask)) then
@@ -1160,7 +1164,7 @@ subroutine vertically_reintegrate_field_block(remap_cs, G, isdf, jsdf, h, h_targ
   logical, allocatable :: do_ij(:,:) ! True for the columns of the block that are reintegrated
   integer :: nz_src, nz_dest        ! The number of layers on the native and remapped grids
   integer :: is, ie, js, je         ! The range of points of the field that are reintegrated
-  integer :: nii, njj, isb, ieb, jsb, jeb, iie, jje, ii, jj
+  integer :: nii, njj, isb0, isb, ieb, jsb, jeb, iie, jje, ii, jj
   integer :: i, j, k                ! Grid index
 
   nz_src = size(field,3)
@@ -1192,8 +1196,10 @@ subroutine vertically_reintegrate_field_block(remap_cs, G, isdf, jsdf, h, h_targ
     reintegrated_field(i,j,k) = 0.
   enddo
 
-  do jsb=js,je,njj ; do isb=is,ie,nii
-    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+  do jsb=js,je,njj ; do isb0=is,ie,nii
+    isb = isb0 ; ieb = min(isb0 + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    if (present(mask)) call trim_block_to_mask(isdf, jsdf, mask, jsb, jeb, isb, ieb)
+    if (isb > ieb) cycle
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
     if (present(mask)) then

@@ -42,7 +42,7 @@ use MOM_regridding,       only : getCoordinateUnits, getCoordinateShortName
 use MOM_regridding,       only : getStaticThickness
 use MOM_remapping,        only : initialize_remapping, end_remapping, remapping_block_supported
 use MOM_remapping,        only : remapping_core_h, remapping_core_w
-use MOM_remapping,        only : remapping_core_h_block, intersect_src_tgt_grids_block
+use MOM_remapping,        only : remapping_core_h_block, intersect_src_tgt_grids_block, trim_block_to_mask
 use MOM_remapping,        only : interpolate_column_block
 use MOM_remapping,        only : remappingSchemesDoc, remappingDefaultScheme
 use MOM_remapping,        only : interpolate_column, reintegrate_column
@@ -971,7 +971,7 @@ subroutine ALE_remap_tracers_block(CS, G, GV, h_old, h_new, Reg, nii, njj, dt, P
   integer :: nconc, ncont ! The numbers of tracers with concentration and content tendency diagnostics
   integer :: iconc_m, icont_m ! The indices of tracer m in work_conc and work_cont, or 0
   integer :: i, j, k, m, n, nz, ntr, is, ie, js, je
-  integer :: isb, ieb, jsb, jeb, iie, jje, ii, jj
+  integer :: isb0, isb, ieb, jsb, jeb, iie, jje, ii, jj
 
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec ; nz = GV%ke
   ntr = Reg%ntr
@@ -1015,8 +1015,10 @@ subroutine ALE_remap_tracers_block(CS, G, GV, h_old, h_new, Reg, nii, njj, dt, P
     work_cont(i,j,k,n) = 0.0
   enddo ; endif
 
-  do jsb=js,je,njj ; do isb=is,ie,nii
-    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+  do jsb=js,je,njj ; do isb0=is,ie,nii
+    isb = isb0 ; ieb = min(isb0 + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    call trim_block_to_mask(G%isd, G%jsd, G%mask2dT, jsb, jeb, isb, ieb)
+    if (isb > ieb) cycle
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
     ! Build the start and final grids
@@ -1549,7 +1551,7 @@ subroutine ALE_remap_vel_block(CS, GV, isd, ied, jsd, jed, is, ie, js, je, nib, 
   logical :: mask_bottom ! If true, zero out velocities in thin layers near the seafloor
   logical :: bad  ! True if the grid intersection failed
   logical :: host_remap ! If true, remap each column on the host with remapping_core_h
-  integer :: i, j, k, nz, isb, ieb, jsb, jeb, iie, jje, ii, jj
+  integer :: i, j, k, nz, isb0, isb, ieb, jsb, jeb, iie, jje, ii, jj
 
   nz = GV%ke
   h_BBL = CS%BBL_h_vel_mask ; h_thin = CS%h_vel_mask
@@ -1562,8 +1564,10 @@ subroutine ALE_remap_vel_block(CS, GV, isd, ied, jsd, jed, is, ie, js, je, nib, 
   !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_ij, u2h_tot, u_bt, h2_tot, &
   !$omp                              ke_c_src, ke_c_tgt, rescale_coef, h_from_bot, near_bot)
 
-  do jsb=js,je,njb ; do isb=is,ie,nib
-    ieb = min(isb + nib - 1, ie) ; jeb = min(jsb + njb - 1, je)
+  do jsb=js,je,njb ; do isb0=is,ie,nib
+    isb = isb0 ; ieb = min(isb0 + nib - 1, ie) ; jeb = min(jsb + njb - 1, je)
+    call trim_block_to_mask(isd, jsd, mask, jsb, jeb, isb, ieb)
+    if (isb > ieb) cycle
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
     ! Make a block copy of the start and final grids and the source velocity
@@ -1747,15 +1751,17 @@ subroutine ALE_remap_interface_vals_block(G, GV, h_old, h_new, int_val, nii, njj
   real :: h_src(nii,njj,SZK_(GV))      ! Columns of source grid layer thicknesses [H ~> m or kg m-2]
   real :: h_tgt(nii,njj,SZK_(GV))      ! Columns of target grid layer thicknesses [H ~> m or kg m-2]
   logical :: do_ij(nii,njj)            ! True for the ocean columns of the block
-  integer :: i, j, k, nz, is, ie, js, je, isb, ieb, jsb, jeb, iie, jje, ii, jj
+  integer :: i, j, k, nz, is, ie, js, je, isb0, isb, ieb, jsb, jeb, iie, jje, ii, jj
 
   nz = GV%ke
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
 
   !$omp target enter data map(alloc: val_src, val_tgt, h_src, h_tgt, do_ij)
 
-  do jsb=js,je,njj ; do isb=is,ie,nii
-    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+  do jsb=js,je,njj ; do isb0=is,ie,nii
+    isb = isb0 ; ieb = min(isb0 + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    call trim_block_to_mask(G%isd, G%jsd, G%mask2dT, jsb, jeb, isb, ieb)
+    if (isb > ieb) cycle
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
     do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))

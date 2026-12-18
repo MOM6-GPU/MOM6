@@ -90,7 +90,7 @@ public remapping_core_h, remapping_core_w
 public initialize_remapping, end_remapping, remapping_set_param, extract_member_remapping_CS
 public remapping_unit_tests, build_reconstructions_1d, average_value_ppoly
 public interpolate_column, reintegrate_column, dzFromH1H2
-public remapping_block_supported, remapping_core_h_block, intersect_src_tgt_grids_block
+public remapping_block_supported, remapping_core_h_block, intersect_src_tgt_grids_block, trim_block_to_mask
 public interpolate_column_block, reintegrate_column_block
 
 ! The following are private parameter constants
@@ -260,6 +260,30 @@ logical function remapping_block_supported(CS, reason)
   if (present(reason)) reason = mesg
 
 end function remapping_block_supported
+
+!> Narrows a block of columns to its first and last columns that are not masked out in every row of the
+!! block, leaving isb > ieb if the whole block is masked out.  The column routines skip the masked columns,
+!! but the block routines sweep every column of a block, so this keeps them from sweeping the land at the
+!! ends of the blocks.
+subroutine trim_block_to_mask(isd, jsd, mask, jsb, jeb, isb, ieb)
+  integer,                    intent(in)    :: isd  !< The lower i-index bound of mask
+  integer,                    intent(in)    :: jsd  !< The lower j-index bound of mask
+  real, dimension(isd:,jsd:), intent(in)    :: mask !< A mask that is 0 for the columns that are skipped [nondim]
+  integer,                    intent(in)    :: jsb  !< The first row of the block
+  integer,                    intent(in)    :: jeb  !< The last row of the block
+  integer,                    intent(inout) :: isb  !< The first column of the block
+  integer,                    intent(inout) :: ieb  !< The last column of the block
+
+  do while (isb <= ieb)
+    if (any(mask(isb,jsb:jeb) > 0.)) exit
+    isb = isb + 1
+  enddo
+  do while (ieb > isb)
+    if (any(mask(ieb,jsb:jeb) > 0.)) exit
+    ieb = ieb - 1
+  enddo
+
+end subroutine trim_block_to_mask
 
 !> Remaps column of values u0 on grid h0 to grid h1 assuming the top edge is aligned and using the OM4
 !! reconstruction methods

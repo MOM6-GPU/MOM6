@@ -21,7 +21,7 @@ use MOM_EOS,           only : EOS_type, calculate_density, EOS_manual_init, EOS_
 use MOM_domains,       only : max_across_PEs, pass_var
 use MOM_string_functions, only : uppercase, extractWord, extract_integer, extract_real
 
-use MOM_remapping, only : remapping_CS
+use MOM_remapping, only : remapping_CS, trim_block_to_mask
 use regrid_consts, only : state_dependent, coordinateUnits
 use regrid_consts, only : coordinateMode, DEFAULT_COORDINATE_MODE
 use regrid_consts, only : REGRIDDING_LAYER, REGRIDDING_ZSTAR
@@ -2017,7 +2017,7 @@ subroutine build_zstar_grid_block(CS, G, GV, h, nom_depth_H, dzInterface, nii, n
   logical, dimension(nii,njj) :: do_ij      ! True for the ocean columns of the block
   logical :: bad, bad_roundoff, bad_repeat  ! Error flags from the block routines
   logical :: filter_motion ! If true, filter the grid motion
-  integer :: i, j, k, nz, nk_new, is, ie, js, je, isb, ieb, jsb, jeb, iie, jje, ii, jj
+  integer :: i, j, k, nz, nk_new, is, ie, js, je, isb0, isb, ieb, jsb, jeb, iie, jje, ii, jj
 
   nz = GV%ke ; nk_new = CS%nk
   is = G%isc-1 ; ie = G%iec+1 ; js = G%jsc-1 ; je = G%jec+1
@@ -2025,8 +2025,15 @@ subroutine build_zstar_grid_block(CS, G, GV, h, nom_depth_H, dzInterface, nii, n
 
   !$omp target enter data map(alloc: h_b, zOld, zNew, dz_b, nominalDepth, totalThickness, do_ij)
 
-  do jsb=js,je,njj ; do isb=is,ie,nii
-    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+  ! The trimmed blocks skip some of the land columns, so all of them are zeroed here.
+  do concurrent (k=1:nk_new+1, j=js:je, i=is:ie, G%mask2dT(i,j)==0.)
+    dzInterface(i,j,k) = 0.
+  enddo
+
+  do jsb=js,je,njj ; do isb0=is,ie,nii
+    isb = isb0 ; ieb = min(isb0 + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    call trim_block_to_mask(G%isd, G%jsd, G%mask2dT, jsb, jeb, isb, ieb)
+    if (isb > ieb) cycle
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
     do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
@@ -2036,13 +2043,9 @@ subroutine build_zstar_grid_block(CS, G, GV, h, nom_depth_H, dzInterface, nii, n
       ! TODO: An ice shelf needs frac_shelf_h as an argument, gathered into the block here.
       totalThickness(ii,jj) = 0.0
     enddo
-    do concurrent (k=1:nk_new+1, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+    do concurrent (k=1:nk_new+1, jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
       i = isb + ii - 1 ; j = jsb + jj - 1
-      if (do_ij(ii,jj)) then
-        dz_b(ii,jj,k) = dzInterface(i,j,k)
-      else
-        dzInterface(i,j,k) = 0.
-      endif
+      dz_b(ii,jj,k) = dzInterface(i,j,k)
     enddo
     do concurrent (k=1:nz, jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
       i = isb + ii - 1 ; j = jsb + jj - 1
@@ -2393,7 +2396,7 @@ subroutine build_rho_grid_block(CS, G, GV, h, nom_depth_H, T, S, eqn_of_state, d
   logical :: bad, not_found  ! Error flags from the block routines
   logical :: filter_motion   ! If true, filter the grid motion
   logical :: nom_depth_ref   ! If true, reference the columns to the nominal depth
-  integer :: i, j, k, nz, nk_new, is, ie, js, je, isb, ieb, jsb, jeb, iie, jje, ii, jj
+  integer :: i, j, k, nz, nk_new, is, ie, js, je, isb0, isb, ieb, jsb, jeb, iie, jje, ii, jj
 
   h_neglect = set_h_neglect(GV, CS%remap_answer_date, h_neglect_edge)
   nz = GV%ke ; nk_new = CS%nk
@@ -2406,8 +2409,15 @@ subroutine build_rho_grid_block(CS, G, GV, h, nom_depth_H, T, S, eqn_of_state, d
 
   !$omp target enter data map(alloc: h_b, T_b, S_b, zOld, zNew, dz_b, nominalDepth, totalThickness, do_ij)
 
-  do jsb=js,je,njj ; do isb=is,ie,nii
-    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+  ! The trimmed blocks skip some of the land columns, so all of them are zeroed here.
+  do concurrent (k=1:nk_new+1, j=js:je, i=is:ie, G%mask2dT(i,j)==0.)
+    dzInterface(i,j,k) = 0.
+  enddo
+
+  do jsb=js,je,njj ; do isb0=is,ie,nii
+    isb = isb0 ; ieb = min(isb0 + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    call trim_block_to_mask(G%isd, G%jsd, G%mask2dT, jsb, jeb, isb, ieb)
+    if (isb > ieb) cycle
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
     do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
@@ -2415,13 +2425,9 @@ subroutine build_rho_grid_block(CS, G, GV, h, nom_depth_H, T, S, eqn_of_state, d
       do_ij(ii,jj) = .not.(G%mask2dT(i,j)==0.)
       totalThickness(ii,jj) = 0.0
     enddo
-    do concurrent (k=1:nk_new+1, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+    do concurrent (k=1:nk_new+1, jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
       i = isb + ii - 1 ; j = jsb + jj - 1
-      if (do_ij(ii,jj)) then
-        dz_b(ii,jj,k) = dzInterface(i,j,k)
-      else
-        dzInterface(i,j,k) = 0.
-      endif
+      dz_b(ii,jj,k) = dzInterface(i,j,k)
     enddo
     ! The densities are found for all of the columns in the block, so all of T and S are copied.
     do concurrent (k=1:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
