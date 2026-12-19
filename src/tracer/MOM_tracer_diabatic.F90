@@ -436,6 +436,7 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
   integer :: isb, ieb           ! The i-index bounds of the current block.
   integer :: jsb, jeb           ! The j-index bounds of the current block.
   integer :: ii, jj             ! Block-local i- and j-index loop variables.
+  integer :: iie, jje           ! The i- and j-extents of the current block.
   nz = GV%ke
 
   if (nz == 1) then
@@ -457,64 +458,64 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
   !$omp target enter data map(to: btm_flux) if(present(btm_flux))
   !$omp target enter data map(to: btm_reservoir) if(present(btm_reservoir))
 
+  ! The global indices are found as ii + (isb - 1) because ifx makes this routine about 20%
+  ! slower when they are found as isb + ii - 1.
   do jsb=js,je,njj ; do isb=is,ie,nii
     jeb = min(je, jsb+njj-1) ; ieb = min(ie, isb+nii-1)
+    jje = jeb - jsb + 1 ; iie = ieb - isb + 1
 
-    do concurrent (j=jsb:jeb, i=isb:ieb) DO_LOCALITY(local(ii, jj))
-      ii = i - isb + 1 ; jj = j - jsb + 1
+    do concurrent (jj=1:jje, ii=1:iie)
       sfc_src(ii,jj) = 0.0 ; btm_src(ii,jj) = 0.0
     enddo
     if (present(sfc_flux)) then
       if (convert_flux) then
-        do concurrent (j=jsb:jeb, i=isb:ieb) DO_LOCALITY(local(ii, jj))
-          ii = i - isb + 1 ; jj = j - jsb + 1
+        do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+          i = ii + (isb - 1) ; j = jj + (jsb - 1)
           sfc_src(ii,jj) = (sfc_flux(i,j)*dt) * GV%RZ_to_H
         enddo
       else
-        do concurrent (j=jsb:jeb, i=isb:ieb) DO_LOCALITY(local(ii, jj))
-          ii = i - isb + 1 ; jj = j - jsb + 1
+        do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+          i = ii + (isb - 1) ; j = jj + (jsb - 1)
           sfc_src(ii,jj) = sfc_flux(i,j)
         enddo
       endif
     endif
     if (present(btm_flux)) then
       if (convert_flux) then
-        do concurrent (j=jsb:jeb, i=isb:ieb) DO_LOCALITY(local(ii, jj))
-          ii = i - isb + 1 ; jj = j - jsb + 1
+        do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+          i = ii + (isb - 1) ; j = jj + (jsb - 1)
           btm_src(ii,jj) = (btm_flux(i,j)*dt) * GV%kg_m2_to_H
         enddo
       else
-        do concurrent (j=jsb:jeb, i=isb:ieb) DO_LOCALITY(local(ii, jj))
-          ii = i - isb + 1 ; jj = j - jsb + 1
+        do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+          i = ii + (isb - 1) ; j = jj + (jsb - 1)
           btm_src(ii,jj) = btm_flux(i,j)
         enddo
       endif
     endif
 
     if (present(sink_rate)) then
-      do concurrent (j=jsb:jeb) DO_LOCALITY(local(jj))
-        jj = j - jsb + 1
+      do concurrent (jj=1:jje) DO_LOCALITY(local(j))
+        j = jj + (jsb - 1)
         ! Find the sinking rates at all interfaces, limiting them if necesary
         ! so that the characteristics do not cross within a timestep.
         !   If a non-constant sinking rate were used, that would be incorprated
         ! here.
         if (use_reservoir) then
-          do concurrent (i=isb:ieb) DO_LOCALITY(local(ii))
-            ii = i - isb + 1
+          do concurrent (ii=1:iie)
             sink(ii,jj,nz+1) = sink_dist
           enddo
-          do k=2,nz ; do concurrent (i=isb:ieb) DO_LOCALITY(local(ii))
-            ii = i - isb + 1
+          do k=2,nz ; do concurrent (ii=1:iie) DO_LOCALITY(local(i))
+            i = ii + (isb - 1)
             sink(ii,jj,K) = sink_dist ; h_minus_dsink(ii,jj,k) = h_old(i,j,k)
           enddo ; enddo
         else
-          do concurrent (i=isb:ieb) DO_LOCALITY(local(ii))
-            ii = i - isb + 1
+          do concurrent (ii=1:iie)
             sink(ii,jj,nz+1) = 0.0
           enddo
           ! Find the limited sinking distance at the interfaces.
-          do k=nz,2,-1 ; do concurrent (i=isb:ieb) DO_LOCALITY(local(ii))
-            ii = i - isb + 1
+          do k=nz,2,-1 ; do concurrent (ii=1:iie) DO_LOCALITY(local(i))
+            i = ii + (isb - 1)
             if (sink(ii,jj,K+1) >= sink_dist) then
               sink(ii,jj,K) = sink_dist
               h_minus_dsink(ii,jj,k) = h_old(i,j,k) + (sink(ii,jj,K+1) - sink(ii,jj,K))
@@ -527,22 +528,22 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
             endif
           enddo ; enddo
         endif
-        do concurrent (i=isb:ieb) DO_LOCALITY(local(ii))
-          ii = i - isb + 1
+        do concurrent (ii=1:iie) DO_LOCALITY(local(i))
+          i = ii + (isb - 1)
           sink(ii,jj,1) = 0.0 ; h_minus_dsink(ii,jj,1) = (h_old(i,j,1) + sink(ii,jj,2))
         enddo
 
         ! Now solve the tridiagonal equation for the tracer concentrations.
-        do concurrent (i=isb:ieb, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(ii, b_denom_1, h_tr))
-          ii = i - isb + 1
+        do concurrent (ii=1:iie, G%mask2dT(ii+(isb-1),j) > 0.0) DO_LOCALITY(local(i, b_denom_1, h_tr))
+          i = ii + (isb - 1)
           b_denom_1 = h_minus_dsink(ii,jj,1) + ent(i,j,1) + h_neglect
           b1(ii,jj) = 1.0 / (b_denom_1 + ent(i,j,2))
           d1(ii,jj) = b_denom_1 * b1(ii,jj)
           h_tr = h_old(i,j,1) + h_neglect
           tr(i,j,1) = (b1(ii,jj)*h_tr)*tr(i,j,1) + b1(ii,jj)*sfc_src(ii,jj)
         enddo
-        do k=2,nz-1 ; do concurrent (i=isb:ieb, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(ii, b_denom_1, h_tr))
-          ii = i - isb + 1
+        do k=2,nz-1 ; do concurrent (ii=1:iie, G%mask2dT(ii+(isb-1),j) > 0.0) DO_LOCALITY(local(i, b_denom_1, h_tr))
+          i = ii + (isb - 1)
           c1(ii,jj,k) = ent(i,j,K) * b1(ii,jj)
           b_denom_1 = h_minus_dsink(ii,jj,k) + d1(ii,jj) * (ent(i,j,K) + sink(ii,jj,K)) + &
                       h_neglect
@@ -552,8 +553,8 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
           tr(i,j,k) = b1(ii,jj) * (h_tr * tr(i,j,k) + &
                                    (ent(i,j,K) + sink(ii,jj,K)) * tr(i,j,k-1))
         enddo ; enddo
-        do concurrent (i=isb:ieb, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(ii, b_denom_1, h_tr))
-          ii = i - isb + 1
+        do concurrent (ii=1:iie, G%mask2dT(ii+(isb-1),j) > 0.0) DO_LOCALITY(local(i, b_denom_1, h_tr))
+          i = ii + (isb - 1)
           c1(ii,jj,nz) = ent(i,j,nz) * b1(ii,jj)
           b_denom_1 = h_minus_dsink(ii,jj,nz) + d1(ii,jj) * (ent(i,j,nz) + sink(ii,jj,nz)) + &
                       h_neglect
@@ -563,8 +564,8 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
                                     (ent(i,j,nz) + sink(ii,jj,nz)) * tr(i,j,nz-1))
         enddo
 
-        do k=nz-1,1,-1 ; do concurrent (i=isb:ieb, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(ii))
-          ii = i - isb + 1
+        do k=nz-1,1,-1 ; do concurrent (ii=1:iie, G%mask2dT(ii+(isb-1),j) > 0.0) DO_LOCALITY(local(i))
+          i = ii + (isb - 1)
           tr(i,j,k) = tr(i,j,k) + c1(ii,jj,k+1)*tr(i,j,k+1)
         enddo ; enddo
       enddo
@@ -572,24 +573,24 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
       !   The bottom reservoir uses the bottom layer concentration from the end of the downward
       ! sweep, which the upward sweep does not change, so it is updated after the solver.
       if (present(btm_reservoir)) then
-        do concurrent (j=jsb:jeb, i=isb:ieb, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(ii, jj))
-          ii = i - isb + 1 ; jj = j - jsb + 1
+        do concurrent (jj=1:jje, ii=1:iie, G%mask2dT(ii+(isb-1),jj+(jsb-1)) > 0.0) DO_LOCALITY(local(i, j))
+          i = ii + (isb - 1) ; j = jj + (jsb - 1)
           btm_reservoir(i,j) = btm_reservoir(i,j) + (sink(ii,jj,nz+1)*tr(i,j,nz)) * GV%H_to_RZ
         enddo
       endif
     else
-      do concurrent (j=jsb:jeb) DO_LOCALITY(local(jj))
-        jj = j - jsb + 1
-        do concurrent (i=isb:ieb, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(ii, b_denom_1, h_tr))
-          ii = i - isb + 1
+      do concurrent (jj=1:jje) DO_LOCALITY(local(j))
+        j = jj + (jsb - 1)
+        do concurrent (ii=1:iie, G%mask2dT(ii+(isb-1),j) > 0.0) DO_LOCALITY(local(i, b_denom_1, h_tr))
+          i = ii + (isb - 1)
           h_tr = h_old(i,j,1) + h_neglect
           b_denom_1 = h_tr + ent(i,j,1)
           b1(ii,jj) = 1.0 / (b_denom_1 + ent(i,j,2))
           d1(ii,jj) = h_tr * b1(ii,jj)
           tr(i,j,1) = (b1(ii,jj)*h_tr)*tr(i,j,1) + b1(ii,jj)*sfc_src(ii,jj)
         enddo
-        do k=2,nz-1 ; do concurrent (i=isb:ieb, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(ii, b_denom_1, h_tr))
-          ii = i - isb + 1
+        do k=2,nz-1 ; do concurrent (ii=1:iie, G%mask2dT(ii+(isb-1),j) > 0.0) DO_LOCALITY(local(i, b_denom_1, h_tr))
+          i = ii + (isb - 1)
           c1(ii,jj,k) = ent(i,j,K) * b1(ii,jj)
           h_tr = h_old(i,j,k) + h_neglect
           b_denom_1 = h_tr + d1(ii,jj) * ent(i,j,K)
@@ -597,8 +598,8 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
           d1(ii,jj) = b_denom_1 * b1(ii,jj)
           tr(i,j,k) = b1(ii,jj) * (h_tr * tr(i,j,k) + ent(i,j,K) * tr(i,j,k-1))
         enddo ; enddo
-        do concurrent (i=isb:ieb, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(ii, b_denom_1, h_tr))
-          ii = i - isb + 1
+        do concurrent (ii=1:iie, G%mask2dT(ii+(isb-1),j) > 0.0) DO_LOCALITY(local(i, b_denom_1, h_tr))
+          i = ii + (isb - 1)
           c1(ii,jj,nz) = ent(i,j,nz) * b1(ii,jj)
           h_tr = h_old(i,j,nz) + h_neglect
           b_denom_1 = h_tr + d1(ii,jj)*ent(i,j,nz)
@@ -606,8 +607,8 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
           tr(i,j,nz) = b1(ii,jj) * (( h_tr * tr(i,j,nz) + btm_src(ii,jj)) + &
                                     ent(i,j,nz) * tr(i,j,nz-1))
         enddo
-        do k=nz-1,1,-1 ; do concurrent (i=isb:ieb, G%mask2dT(i,j) > 0.0) DO_LOCALITY(local(ii))
-          ii = i - isb + 1
+        do k=nz-1,1,-1 ; do concurrent (ii=1:iie, G%mask2dT(ii+(isb-1),j) > 0.0) DO_LOCALITY(local(i))
+          i = ii + (isb - 1)
           tr(i,j,k) = tr(i,j,k) + c1(ii,jj,k+1)*tr(i,j,k+1)
         enddo ; enddo
       enddo
