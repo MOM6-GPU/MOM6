@@ -30,6 +30,7 @@ use MOM_regridding,       only : initialize_regridding, regridding_main, end_reg
 use MOM_regridding,       only : uniformResolution
 use MOM_regridding,       only : inflate_vanished_layers_old
 use MOM_regridding,       only : regridding_preadjust_reqs, convective_adjustment
+use MOM_regridding,       only : convective_adjustment_block
 use MOM_regridding,       only : set_target_densities_from_GV, set_target_densities
 use MOM_regridding,       only : regriddingCoordinateModeDoc, DEFAULT_COORDINATE_MODE
 use MOM_regridding,       only : regriddingInterpSchemeDoc, regriddingDefaultInterpScheme
@@ -41,7 +42,7 @@ use MOM_regridding,       only : getCoordinateUnits, getCoordinateShortName
 use MOM_regridding,       only : getStaticThickness
 use MOM_remapping,        only : initialize_remapping, end_remapping, remapping_block_supported
 use MOM_remapping,        only : remapping_core_h, remapping_core_w
-use MOM_remapping,        only : remapping_core_h_block, intersect_src_tgt_grids_block
+use MOM_remapping,        only : remapping_core_h_block, intersect_src_tgt_grids_block, trim_block_to_mask
 use MOM_remapping,        only : interpolate_column_block
 use MOM_remapping,        only : remappingSchemesDoc, remappingDefaultScheme
 use MOM_remapping,        only : interpolate_column, reintegrate_column
@@ -557,10 +558,15 @@ subroutine pre_ALE_adjustments(G, GV, US, h, tv, Reg, CS, u, v)
                                     optional, intent(inout) :: v   !< Meridional velocity field [L T-1 ~> m s-1]
 
   integer :: ntr
+  integer :: nii, njj ! The i and j block sizes
 
   ! Do column-wise convective adjustment.
   ! Tracers and velocities should probably also undergo consistent adjustments.
-  if (CS%do_conv_adj) call convective_adjustment(G, GV, h, tv)
+  if (CS%do_conv_adj) then
+    nii = CS%niblock ; if (nii == 0) nii = G%iec - G%isc + 3
+    njj = CS%njblock ; if (njj == 0) njj = G%jec - G%jsc + 3
+    call convective_adjustment_block(G, GV, h, tv, nii, njj)
+  endif
 
   if (CS%use_hybgen_unmix) then
     ntr = 0 ; if (associated(Reg)) ntr = Reg%ntr
@@ -569,14 +575,13 @@ subroutine pre_ALE_adjustments(G, GV, US, h, tv, Reg, CS, u, v)
 
 end subroutine pre_ALE_adjustments
 
-!> Returns true if pre_ALE_adjustments may change the thicknesses or tracers.  This is only needed to
-!! decide whether the GPU-CPU data transfers around pre_ALE_adjustments are needed, and it gets around
-!! the privacy of the do_conv_adj and use_hybgen_unmix flags.  Remove it once convective_adjustment
-!! and hybgen_unmix are on the device.
+!> Returns true if pre_ALE_adjustments may change the thicknesses or tracers on the host.  This is only
+!! needed to decide whether the GPU-CPU data transfers around pre_ALE_adjustments are needed, and it gets
+!! around the privacy of the use_hybgen_unmix flag.  Remove it once hybgen_unmix is on the device.
 logical function pre_ALE_adjusts_state(CS)
   type(ALE_CS), pointer :: CS  !< Regridding parameters and options
 
-  pre_ALE_adjusts_state = CS%do_conv_adj .or. CS%use_hybgen_unmix
+  pre_ALE_adjusts_state = CS%use_hybgen_unmix
 end function pre_ALE_adjusts_state
 
 !> Takes care of building a new grid. The creation of the new grid can be based on z coordinates,
@@ -940,7 +945,8 @@ subroutine ALE_remap_tracers_block(CS, G, GV, h_old, h_new, Reg, nii, njj, dt, P
     slp_b, &      ! Work array for the PLM slopes [CU ~> Conc]
     mslp_b        ! Work array for the monotonized PLM slopes [CU ~> Conc]
   real, dimension(nii,njj,SZK_(GV),2) :: &
-    ppoly_E_b, &  ! Edge values of the reconstructions [CU ~> Conc]
+    ppoly_E_b     ! Edge values of the reconstructions [CU ~> Conc]
+  real, dimension(nii,njj,SZK_(GV),3) :: &
     ppoly_coefs_b ! Coefficients of the reconstructions [CU ~> Conc]
   real, dimension(nii,njj,2*SZK_(GV)+1) :: &
     h_sub_b, &    ! Sub-cell thicknesses [H ~> m or kg m-2]
@@ -965,7 +971,7 @@ subroutine ALE_remap_tracers_block(CS, G, GV, h_old, h_new, Reg, nii, njj, dt, P
   integer :: nconc, ncont ! The numbers of tracers with concentration and content tendency diagnostics
   integer :: iconc_m, icont_m ! The indices of tracer m in work_conc and work_cont, or 0
   integer :: i, j, k, m, n, nz, ntr, is, ie, js, je
-  integer :: isb, ieb, jsb, jeb, iie, jje, ii, jj
+  integer :: isb0, isb, ieb, jsb, jeb, iie, jje, ii, jj
 
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec ; nz = GV%ke
   ntr = Reg%ntr
@@ -1009,8 +1015,10 @@ subroutine ALE_remap_tracers_block(CS, G, GV, h_old, h_new, Reg, nii, njj, dt, P
     work_cont(i,j,k,n) = 0.0
   enddo ; endif
 
-  do jsb=js,je,njj ; do isb=is,ie,nii
-    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+  do jsb=js,je,njj ; do isb0=is,ie,nii
+    isb = isb0 ; ieb = min(isb0 + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    call trim_block_to_mask(G%isd, G%jsd, G%mask2dT, jsb, jeb, isb, ieb)
+    if (isb > ieb) cycle
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
     ! Build the start and final grids
@@ -1517,7 +1525,8 @@ subroutine ALE_remap_vel_block(CS, GV, isd, ied, jsd, jed, is, ie, js, je, nib, 
     slp_b, &      ! Work array for the PLM slopes [L T-1 ~> m s-1]
     mslp_b        ! Work array for the monotonized PLM slopes [L T-1 ~> m s-1]
   real, dimension(nib,njb,SZK_(GV),2) :: &
-    ppoly_E_b, &  ! Edge values of the reconstructions [L T-1 ~> m s-1]
+    ppoly_E_b     ! Edge values of the reconstructions [L T-1 ~> m s-1]
+  real, dimension(nib,njb,SZK_(GV),3) :: &
     ppoly_coefs_b ! Coefficients of the reconstructions [L T-1 ~> m s-1]
   real, dimension(nib,njb,2*SZK_(GV)+1) :: &
     h_sub_b, &    ! Sub-cell thicknesses [H ~> m or kg m-2]
@@ -1542,7 +1551,7 @@ subroutine ALE_remap_vel_block(CS, GV, isd, ied, jsd, jed, is, ie, js, je, nib, 
   logical :: mask_bottom ! If true, zero out velocities in thin layers near the seafloor
   logical :: bad  ! True if the grid intersection failed
   logical :: host_remap ! If true, remap each column on the host with remapping_core_h
-  integer :: i, j, k, nz, isb, ieb, jsb, jeb, iie, jje, ii, jj
+  integer :: i, j, k, nz, isb0, isb, ieb, jsb, jeb, iie, jje, ii, jj
 
   nz = GV%ke
   h_BBL = CS%BBL_h_vel_mask ; h_thin = CS%h_vel_mask
@@ -1555,8 +1564,10 @@ subroutine ALE_remap_vel_block(CS, GV, isd, ied, jsd, jed, is, ie, js, je, nib, 
   !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_ij, u2h_tot, u_bt, h2_tot, &
   !$omp                              ke_c_src, ke_c_tgt, rescale_coef, h_from_bot, near_bot)
 
-  do jsb=js,je,njb ; do isb=is,ie,nib
-    ieb = min(isb + nib - 1, ie) ; jeb = min(jsb + njb - 1, je)
+  do jsb=js,je,njb ; do isb0=is,ie,nib
+    isb = isb0 ; ieb = min(isb0 + nib - 1, ie) ; jeb = min(jsb + njb - 1, je)
+    call trim_block_to_mask(isd, jsd, mask, jsb, jeb, isb, ieb)
+    if (isb > ieb) cycle
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
     ! Make a block copy of the start and final grids and the source velocity
@@ -1740,15 +1751,17 @@ subroutine ALE_remap_interface_vals_block(G, GV, h_old, h_new, int_val, nii, njj
   real :: h_src(nii,njj,SZK_(GV))      ! Columns of source grid layer thicknesses [H ~> m or kg m-2]
   real :: h_tgt(nii,njj,SZK_(GV))      ! Columns of target grid layer thicknesses [H ~> m or kg m-2]
   logical :: do_ij(nii,njj)            ! True for the ocean columns of the block
-  integer :: i, j, k, nz, is, ie, js, je, isb, ieb, jsb, jeb, iie, jje, ii, jj
+  integer :: i, j, k, nz, is, ie, js, je, isb0, isb, ieb, jsb, jeb, iie, jje, ii, jj
 
   nz = GV%ke
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
 
   !$omp target enter data map(alloc: val_src, val_tgt, h_src, h_tgt, do_ij)
 
-  do jsb=js,je,njj ; do isb=is,ie,nii
-    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+  do jsb=js,je,njj ; do isb0=is,ie,nii
+    isb = isb0 ; ieb = min(isb0 + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    call trim_block_to_mask(G%isd, G%jsd, G%mask2dT, jsb, jeb, isb, ieb)
+    if (isb > ieb) cycle
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
     do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
