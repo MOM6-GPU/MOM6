@@ -186,6 +186,10 @@ type, public :: diabatic_CS ; private
                                      !! reproduce OM4 era models
   real    :: ref_h_mld = 0.0         !< The depth of the "surface"  density used in a difference mixed based
                                      !! MLD calculation [Z ~> m].
+  integer :: MLD_niblock             !< The i block size used to diagnose mixed layer depths from
+                                     !! density differences [nondim].
+  integer :: MLD_njblock             !< The j block size used to diagnose mixed layer depths from
+                                     !! density differences [nondim].
   logical :: Use_KdWork_diag = .false.  !< Logical flag to indicate if any Kd_work diagnostics are on.
   logical :: Use_N2_diag = .false.   !< Logical flag to indicate if any N2 diagnostics are on.
   logical :: MLD_param_003 = .false. !< Logical flag if MLD in brine plume should use the 0.03 mixed layer depth
@@ -590,22 +594,26 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
     if (CS%MLD_param_003) then
       call diagnoseMLDbyDensityDifference(CS%id_MLD_003, h, tv, 0.03*US%kg_m3_to_R, G, GV, US, CS%diag, &
                                           CS%ref_h_mld, CS%id_MLD_003_zr, CS%id_MLD_003_rr, &
+                                          CS%MLD_niblock, CS%MLD_njblock, &
                                           id_N2subML=CS%id_subMLN2, id_MLDsq=CS%id_mlotstsq, dz_subML=CS%dz_subML_N2, &
                                           MLD_out=visc%MLD_param)
       call convert_MLD_to_ML_thickness(visc%MLD_param, h, visc%h_ML_param, tv, G, GV)
     else
       call diagnoseMLDbyDensityDifference(CS%id_MLD_003, h, tv, 0.03*US%kg_m3_to_R, G, GV, US, CS%diag, &
                                           CS%ref_h_mld, CS%id_MLD_003_zr, CS%id_MLD_003_rr, &
+                                          CS%MLD_niblock, CS%MLD_njblock, &
                                           id_N2subML=CS%id_subMLN2, id_MLDsq=CS%id_mlotstsq, dz_subML=CS%dz_subML_N2)
     endif
   endif
   if (CS%id_MLD_0125 > 0) then
     call diagnoseMLDbyDensityDifference(CS%id_MLD_0125, h, tv, 0.125*US%kg_m3_to_R, G, GV, US, CS%diag, &
-                                        ref_H_MLD=0.0, id_ref_z=-1, id_ref_rho=-1)
+                                        ref_H_MLD=0.0, id_ref_z=-1, id_ref_rho=-1, &
+                                        niblock=CS%MLD_niblock, njblock=CS%MLD_njblock)
   endif
   if (CS%id_MLD_user > 0) then
     call diagnoseMLDbyDensityDifference(CS%id_MLD_user, h, tv, CS%MLDdensityDifference, G, GV, US, CS%diag, &
-                                        ref_H_MLD=0.0, id_ref_z=-1, id_ref_rho=-1)
+                                        ref_H_MLD=0.0, id_ref_z=-1, id_ref_rho=-1, &
+                                        niblock=CS%MLD_niblock, njblock=CS%MLD_njblock)
   endif
   if ((CS%id_MLD_EN1 > 0) .or. (CS%id_MLD_EN2 > 0) .or. (CS%id_MLD_EN3 > 0) .or. (CS%MLD_param_EN1)) then
     ! Surface Mixed Layer diagnostic
@@ -3680,6 +3688,8 @@ subroutine diabatic_driver_init(Time, G, GV, US, param_file, useALEalgorithm, di
   character(len=40)  :: mdl = "MOM_diabatic_driver" ! This module's name.
   character(len=48)  :: thickness_units
   character(len=20)  :: brine_plume_mld_def
+  integer, parameter :: default_MLD_niblock = 0 ! Default i block size for the MLD diagnostics [nondim].
+  integer, parameter :: default_MLD_njblock = 1 ! Default j block size for the MLD diagnostics [nondim].
   logical :: physical_OBL_scheme, do_brine_plume
   integer :: isd, ied, jsd, jed, IsdB, IedB, JsdB, JedB, nz, nbands
   isd  = G%isd  ; ied  = G%ied  ; jsd  = G%jsd  ; jed  = G%jed ; nz = GV%ke
@@ -4003,6 +4013,20 @@ subroutine diabatic_driver_init(Time, G, GV, US, param_file, useALEalgorithm, di
                  "The distance over which to calculate a diagnostic of the "//&
                  "stratification at the base of the mixed layer.", &
                  units='m', default=50.0, scale=US%m_to_Z)
+  call get_param(param_file, mdl, "DIAGNOSE_MLD_NIBLOCK", CS%MLD_niblock, &
+                 "The i-direction block size used to diagnose mixed layer depths from "//&
+                 "density differences. If 0, the full computational extent in i is used.", &
+                 default=default_MLD_niblock, layoutParam=.true.)
+  call get_param(param_file, mdl, "DIAGNOSE_MLD_NJBLOCK", CS%MLD_njblock, &
+                 "The j-direction block size used to diagnose mixed layer depths from "//&
+                 "density differences. If 0, the full computational extent in j is used.", &
+                 default=default_MLD_njblock, layoutParam=.true.)
+  if (CS%MLD_niblock < 0) &
+    call MOM_error(FATAL, "DIAGNOSE_MLD_NIBLOCK must be nonnegative; "//&
+                          "use 0 to select the full computational extent in i.")
+  if (CS%MLD_njblock < 0) &
+    call MOM_error(FATAL, "DIAGNOSE_MLD_NJBLOCK must be nonnegative; "//&
+                          "use 0 to select the full computational extent in j.")
 
   ! diagnostics for values prior to diabatic and prior to ALE
   CS%id_u_predia = register_diag_field('ocean_model', 'u_predia', diag%axesCuL, Time, &
