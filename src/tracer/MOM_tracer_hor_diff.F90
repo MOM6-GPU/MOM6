@@ -212,10 +212,10 @@ subroutine tracer_hordiff(h, dt, MEKE, VarMix, visc, G, GV, US, CS, Reg, tv, do_
   !$omp target enter data map(to: Reg, Reg%Tr, CS) map(alloc: khdt_x, khdt_y, kh_u, kh_v)
   !$ do m = 1, Reg%ntr
     !$omp target enter data map(to: Reg%Tr(m)%t)
-    !$omp target enter data map(to: Reg%Tr(m)%df_x) if(associated(Reg%Tr(m)%df_x))
-    !$omp target enter data map(to: Reg%Tr(m)%df_y) if(associated(Reg%Tr(m)%df_y))
-    !$omp target enter data map(to: Reg%Tr(m)%df2d_x) if(associated(Reg%Tr(m)%df2d_x))
-    !$omp target enter data map(to: Reg%Tr(m)%df2d_y) if(associated(Reg%Tr(m)%df2d_y))
+    !$omp target enter data map(alloc: Reg%Tr(m)%df_x) if(associated(Reg%Tr(m)%df_x))
+    !$omp target enter data map(alloc: Reg%Tr(m)%df_y) if(associated(Reg%Tr(m)%df_y))
+    !$omp target enter data map(alloc: Reg%Tr(m)%df2d_x) if(associated(Reg%Tr(m)%df2d_x))
+    !$omp target enter data map(alloc: Reg%Tr(m)%df2d_y) if(associated(Reg%Tr(m)%df2d_y))
   !$ enddo
 
   ntr = Reg%ntr
@@ -411,26 +411,28 @@ subroutine tracer_hordiff(h, dt, MEKE, VarMix, visc, G, GV, US, CS, Reg, tv, do_
     num_itts = 1 ; I_numitts = 1.0
   endif
 
+  ! Zero the whole of these arrays, because they are only allocated on the device above and all of
+  ! their values are copied back to the host below.
   do m=1,ntr
     if (associated(Reg%Tr(m)%df_x)) then
-      do k=1,nz ; do j=js,je ; do I=is-1,ie
+      do concurrent (k=1:nz, j=G%jsd:G%jed, I=G%IsdB:G%IedB)
         Reg%Tr(m)%df_x(I,j,k) = 0.0
-      enddo ; enddo ; enddo
-      !$omp target update to(Reg%Tr(m)%df_x)
+      enddo
     endif
     if (associated(Reg%Tr(m)%df_y)) then
-      do k=1,nz ; do J=js-1,je ; do i=is,ie
+      do concurrent (k=1:nz, J=G%JsdB:G%JedB, i=G%isd:G%ied)
         Reg%Tr(m)%df_y(i,J,k) = 0.0
-      enddo ; enddo ; enddo
-      !$omp target update to(Reg%Tr(m)%df_y)
+      enddo
     endif
     if (associated(Reg%Tr(m)%df2d_x)) then
-      do j=js,je ; do I=is-1,ie ; Reg%Tr(m)%df2d_x(I,j) = 0.0 ; enddo ; enddo
-      !$omp target update to(Reg%Tr(m)%df2d_x)
+      do concurrent (j=G%jsd:G%jed, I=G%IsdB:G%IedB)
+        Reg%Tr(m)%df2d_x(I,j) = 0.0
+      enddo
     endif
     if (associated(Reg%Tr(m)%df2d_y)) then
-      do J=js-1,je ; do i=is,ie ; Reg%Tr(m)%df2d_y(i,J) = 0.0 ; enddo ; enddo
-      !$omp target update to(Reg%Tr(m)%df2d_y)
+      do concurrent (J=G%JsdB:G%JedB, i=G%isd:G%ied)
+        Reg%Tr(m)%df2d_y(i,J) = 0.0
+      enddo
     endif
   enddo
 
