@@ -340,42 +340,36 @@ subroutine tracer_hordiff(h, dt, MEKE, VarMix, visc, G, GV, US, CS, Reg, tv, do_
     endif ! VarMix
 
     if (CS%max_diff_CFL > 0.0) then
-      !$omp target update from(khdt_x, khdt_y, Kh_u, Kh_v)
       if ((CS%id_KhTr_u > 0) .or. (CS%id_KhTr_h > 0)) then
-        !$OMP parallel do default(shared) private(khdt_max)
-        do j=js,je ; do I=is-1,ie
+        do concurrent (j=js:je, I=is-1:ie) DO_LOCALITY(local(khdt_max))
           khdt_max = 0.125*CS%max_diff_CFL * min(G%areaT(i,j), G%areaT(i+1,j))
           if (khdt_x(I,j) > khdt_max) then
             khdt_x(I,j) = khdt_max
             if (dt*(G%dy_Cu(I,j)*G%IdxCu(I,j)) > 0.0) &
               Kh_u(I,j,1) = khdt_x(I,j) / (dt*(G%dy_Cu(I,j)*G%IdxCu(I,j)))
           endif
-        enddo ; enddo
+        enddo
       else
-        !$OMP parallel do default(shared) private(khdt_max)
-        do j=js,je ; do I=is-1,ie
+        do concurrent (j=js:je, I=is-1:ie) DO_LOCALITY(local(khdt_max))
           khdt_max = 0.125*CS%max_diff_CFL * min(G%areaT(i,j), G%areaT(i+1,j))
           khdt_x(I,j) = min(khdt_x(I,j), khdt_max)
-        enddo ; enddo
+        enddo
       endif
       if ((CS%id_KhTr_v > 0) .or. (CS%id_KhTr_h > 0)) then
-        !$OMP parallel do default(shared) private(khdt_max)
-        do J=js-1,je ; do i=is,ie
+        do concurrent (J=js-1:je, i=is:ie) DO_LOCALITY(local(khdt_max))
           khdt_max = 0.125*CS%max_diff_CFL * min(G%areaT(i,j), G%areaT(i,j+1))
           if (khdt_y(i,J) > khdt_max) then
             khdt_y(i,J) = khdt_max
             if (dt*(G%dx_Cv(i,J)*G%IdyCv(i,J)) > 0.0) &
               Kh_v(i,J,1) = khdt_y(i,J) / (dt*(G%dx_Cv(i,J)*G%IdyCv(i,J)))
           endif
-        enddo ; enddo
+        enddo
       else
-        !$OMP parallel do default(shared) private(khdt_max)
-        do J=js-1,je ; do i=is,ie
+        do concurrent (J=js-1:je, i=is:ie) DO_LOCALITY(local(khdt_max))
           khdt_max = 0.125*CS%max_diff_CFL * min(G%areaT(i,j), G%areaT(i,j+1))
           khdt_y(i,J) = min(khdt_y(i,J), khdt_max)
-        enddo ; enddo
+        enddo
       endif
-      !$omp target update to(khdt_x, khdt_y, Kh_u, Kh_v)
     endif
 
   else ! .not. do_online
