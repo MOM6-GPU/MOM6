@@ -326,6 +326,7 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
   integer :: i, j, k, is, ie, js, je, nz
   logical :: showCallTree ! If true, show the call tree
   logical :: state_on_device ! If true, tv and fluxes stay mapped from the first make_frazil to the second.
+  logical :: MLD_on_device ! If true, mixed layer depths are diagnosed from density differences, on the device.
 
   real, allocatable, dimension(:,:,:)    :: h_in  ! thickness before thermodynamics [H ~> m or kg m-2]
   real, allocatable, dimension(:,:,:)    :: t_in  ! temperature before thermodynamics [C ~> degC]
@@ -493,6 +494,13 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
   call cpu_clock_end(id_clock_pass)
 
   call disable_averaging(CS%diag)
+
+  ! Keep the state that the density-difference MLD diagnostics use mapped from here until they are done.
+  MLD_on_device = (CS%id_MLD_003 > 0 .or. CS%id_subMLN2 > 0 .or. CS%id_mlotstsq > 0 .or. CS%MLD_param_003 .or. &
+                   CS%id_MLD_0125 > 0 .or. CS%id_MLD_user > 0)
+  !$omp target enter data map(to: tv, tv%T, tv%S) if(MLD_on_device)
+  !$omp target enter data map(to: tv%SpV_avg) if(MLD_on_device .and. allocated(tv%SpV_avg))
+
   ! Frazil formation keeps temperature above the freezing point.
   ! make_frazil is deliberately called at both the beginning and at
   ! the end of the diabatic processes.
@@ -586,6 +594,7 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
 
     deallocate(h_in, t_in, s_in)
     !$omp target update to(h)
+    !$omp target update to(tv%T, tv%S) if(MLD_on_device)
   endif
 
   ! Diagnose mixed layer depths.
@@ -615,6 +624,8 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
                                         ref_H_MLD=0.0, id_ref_z=-1, id_ref_rho=-1, &
                                         niblock=CS%MLD_niblock, njblock=CS%MLD_njblock)
   endif
+  !$omp target exit data map(release: tv%SpV_avg) if(MLD_on_device .and. allocated(tv%SpV_avg))
+  !$omp target exit data map(release: tv%T, tv%S, tv) if(MLD_on_device)
   if ((CS%id_MLD_EN1 > 0) .or. (CS%id_MLD_EN2 > 0) .or. (CS%id_MLD_EN3 > 0) .or. (CS%MLD_param_EN1)) then
     ! Surface Mixed Layer diagnostic
     if (CS%MLD_param_EN1) then
@@ -3689,7 +3700,11 @@ subroutine diabatic_driver_init(Time, G, GV, US, param_file, useALEalgorithm, di
   character(len=48)  :: thickness_units
   character(len=20)  :: brine_plume_mld_def
   integer, parameter :: default_MLD_niblock = 0 ! Default i block size for the MLD diagnostics [nondim].
+#ifdef __NVCOMPILER_OPENMP_GPU
+  integer, parameter :: default_MLD_njblock = 0 ! Default j block size for the MLD diagnostics [nondim].
+#else
   integer, parameter :: default_MLD_njblock = 1 ! Default j block size for the MLD diagnostics [nondim].
+#endif
   logical :: physical_OBL_scheme, do_brine_plume
   integer :: isd, ied, jsd, jed, IsdB, IedB, JsdB, JedB, nz, nbands
   isd  = G%isd  ; ied  = G%ied  ; jsd  = G%jsd  ; jed  = G%jed ; nz = GV%ke

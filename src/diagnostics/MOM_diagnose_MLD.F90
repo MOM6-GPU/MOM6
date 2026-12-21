@@ -20,6 +20,7 @@ use MOM_verticalGrid,  only : verticalGrid_type
 implicit none ; private
 
 #include <MOM_memory.h>
+#include "do_concurrent_compat.h"
 
 public diagnoseMLDbyEnergy, diagnoseMLDbyDensityDifference
 
@@ -152,12 +153,16 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec ; nz = GV%ke
 
   p_ref = GV%H_to_RZ * GV%Z_to_H * GV%g_Earth * ref_h_mld
-  do k=1,nz ; do jj=1,njj ; do ii=1,nii
+  !$omp target enter data map(alloc: dZ_3d, pRef_MLD, rho_MLD, dZ, dZm1, rhoSurf, deltaRhoAtKm1, deltaRhoAtK, &
+  !$omp                              H_subML, dH_N2, dZ_N2, T_subML, S_subML, T_deeper, S_deeper, pRef_N2, &
+  !$omp                              rho_subML, rho_deeper, N2_region_set, z_ref_diag, rhoSurf_2d, MLD, MLD2, subMLN2)
+
+  do concurrent (k=1:nz, jj=1:njj, ii=1:nii)
     pRef_MLD(ii,jj,k) = p_ref
-  enddo ; enddo ; enddo
-  do j=G%jsd,G%jed ; do i=G%isd,G%ied
+  enddo
+  do concurrent (j=G%jsd:G%jed, i=G%isd:G%ied)
     z_ref_diag(i,j) = 0.
-  enddo ; enddo
+  enddo
 
   do jsb=js,je,njj ; do isb=is,ie,nii
     jeb = min(je, jsb+njj-1) ; ieb = min(ie, isb+nii-1)
@@ -168,22 +173,23 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
     EOSdom(3,1) = 1 ; EOSdom(3,2) = nz
 
     ! Find the vertical distances across layers.
-    call thickness_to_dz(h, tv, dZ_3d, G, GV, US, nii, njj, isb, ieb, jsb, jeb)
+    call thickness_to_dz(h, tv, dZ_3d, G, GV, US, nii, njj, isb, ieb, jsb, jeb, &
+                         do_offload=.true.)
 
     ! Find the layer densities at the reference pressure (sigma-0 if the reference depth is 0).
     call calculate_density(tv%T(isb:ieb,jsb:jeb,:), tv%S(isb:ieb,jsb:jeb,:), pRef_MLD, rho_MLD, &
                            tv%eqn_of_state, EOSdom)
 
     if (p_ref /= 0.0) then
-      do jj=1,jje
+      do concurrent (jj=1:jje) DO_LOCALITY(local(j,k))
         j = jsb + jj - 1
-        do ii=1,iie
+        do concurrent (ii=1:iie)
           rhoSurf(ii,jj) = 0.0
           dZ(ii,jj) = 0.5 * dZ_3d(ii,jj,1) ! Depth of center of surface layer
           if (dZ(ii,jj) >= ref_h_mld) rhoSurf(ii,jj) = rho_MLD(ii,jj,1)
         enddo
         do k=2,nz
-          do ii=1,iie
+          do concurrent (ii=1:iie) DO_LOCALITY(local(i,dddpth,aFac))
             i = isb + ii - 1
             dZm1(ii,jj) = dZ(ii,jj) ! Depth of center of layer K-1
             dZ(ii,jj) = dZ(ii,jj) + 0.5 * ( dZ_3d(ii,jj,k) + dZ_3d(ii,jj,k-1) ) ! Depth of center of layer K
@@ -199,7 +205,7 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
             endif
           enddo
         enddo
-        do ii=1,iie
+        do concurrent (ii=1:iie) DO_LOCALITY(local(i))
           i = isb + ii - 1
           dZ(ii,jj) = 0.5 * dZ_3d(ii,jj,1) ! reset dZ to surface depth
           rhoSurf_2d(i,j) = rhoSurf(ii,jj)
@@ -214,7 +220,7 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
         enddo
       enddo
     elseif (p_ref == 0.0) then
-      do jj=1,jje ; do ii=1,iie
+      do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i,j))
         i = isb + ii - 1 ; j = jsb + jj - 1
         dZ(ii,jj) = 0.5 * dZ_3d(ii,jj,1) ! Depth of center of surface layer
         rhoSurf(ii,jj) = rho_MLD(ii,jj,1)
@@ -227,13 +233,13 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
           T_subML(ii,jj) = 0.0  ; S_subML(ii,jj) = 0.0 ; T_deeper(ii,jj) = 0.0 ; S_deeper(ii,jj) = 0.0
           N2_region_set(ii,jj) = (G%mask2dT(i,j)<0.5) ! Only need to work on ocean points.
         endif
-      enddo ; enddo
+      enddo
     endif
 
-    do jj=1,jje
+    do concurrent (jj=1:jje) DO_LOCALITY(local(j,k))
       j = jsb + jj - 1
       do k=2,nz
-        do ii=1,iie
+        do concurrent (ii=1:iie)
           dZm1(ii,jj) = dZ(ii,jj) ! Depth of center of layer K-1
           dZ(ii,jj) = dZ(ii,jj) + 0.5 * ( dZ_3d(ii,jj,k) + dZ_3d(ii,jj,k-1) ) ! Depth of center of layer K
         enddo
@@ -241,7 +247,7 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
         ! Prepare to calculate stratification, N2, immediately below the mixed layer by finding
         ! the cells that extend over at least dz_subML.
         if (id_N2>0) then
-          do ii=1,iie
+          do concurrent (ii=1:iie) DO_LOCALITY(local(i))
             i = isb + ii - 1
             if (MLD(i,j) == 0.0) then  ! Still in the mixed layer.
               H_subML(ii,jj) = H_subML(ii,jj) + h(i,j,k)
@@ -266,7 +272,7 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
         endif ! id_N2>0
 
         ! Mixed-layer depth, using sigma-0 (surface reference pressure)
-        do ii=1,iie
+        do concurrent (ii=1:iie) DO_LOCALITY(local(i,ddRho,aFac))
           i = isb + ii - 1
           deltaRhoAtKm1(ii,jj) = deltaRhoAtK(ii,jj) ! Store value from previous iteration of K
           deltaRhoAtK(ii,jj) = rho_MLD(ii,jj,k) - rhoSurf(ii,jj) ! Density difference between layer K and surface
@@ -279,7 +285,7 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
           if (id_SQ > 0) MLD2(i,j) = MLD(i,j)**2
         enddo ! i-loop
       enddo ! k-loop
-      do ii=1,iie
+      do concurrent (ii=1:iie) DO_LOCALITY(local(i))
         i = isb + ii - 1
         if ((MLD(i,j) == 0.) .and. (deltaRhoAtK(ii,jj) < densityDiff)) &
           MLD(i,j) = dZ(ii,jj) ! Mixing goes to the bottom
@@ -287,9 +293,9 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
     enddo ! j-loop
 
     if (id_N2>0) then  ! Now actually calculate stratification, N2, below the mixed layer.
-      do jj=1,jje ; do ii=1,iie
+      do concurrent (jj=1:jje, ii=1:iie)
         pRef_N2(ii,jj) = (GV%g_Earth * GV%H_to_RZ) * (H_subML(ii,jj) + 0.5*dH_N2(ii,jj))
-      enddo ; enddo
+      enddo
       ! if ((.not.N2_region_set(i)) .and. (dZ_N2(i) > 0.5*dZ_sub_ML)) then
       !    ! Use whatever stratification we can, measured over whatever distance is available?
       !    T_deeper(i) = tv%T(i,j,nz) ; S_deeper(i) = tv%S(i,j,nz)
@@ -297,14 +303,23 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
       ! endif
       call calculate_density(T_subML, S_subML, pRef_N2, rho_subML, tv%eqn_of_state, EOSdom(1:2,:))
       call calculate_density(T_deeper, S_deeper, pRef_N2, rho_deeper, tv%eqn_of_state, EOSdom(1:2,:))
-      do jj=1,jje ; do ii=1,iie
+      do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i,j))
         i = isb + ii - 1 ; j = jsb + jj - 1
         if ((G%mask2dT(i,j) > 0.0) .and. N2_region_set(ii,jj)) then
           subMLN2(i,j) =  gE_rho0 * (rho_deeper(ii,jj) - rho_subML(ii,jj)) / dH_N2(ii,jj)
         endif
-      enddo ; enddo
+      enddo
     endif
   enddo ; enddo ! ij block loop
+
+  !$omp target update from(MLD) if((id_MLD > 0) .or. present(MLD_out))
+  !$omp target update from(subMLN2) if(id_N2 > 0)
+  !$omp target update from(MLD2) if(id_SQ > 0)
+  !$omp target update from(z_ref_diag) if((id_ref_z > 0) .and. (p_ref/=0.))
+  !$omp target update from(rhoSurf_2d) if(id_ref_rho > 0)
+  !$omp target exit data map(delete: dZ_3d, pRef_MLD, rho_MLD, dZ, dZm1, rhoSurf, deltaRhoAtKm1, deltaRhoAtK, &
+  !$omp                              H_subML, dH_N2, dZ_N2, T_subML, S_subML, T_deeper, S_deeper, pRef_N2, &
+  !$omp                              rho_subML, rho_deeper, N2_region_set, z_ref_diag, rhoSurf_2d, MLD, MLD2, subMLN2)
 
   if (id_MLD > 0) call post_data(id_MLD, MLD, diagPtr)
   if (id_N2 > 0)  call post_data(id_N2, subMLN2, diagPtr)
