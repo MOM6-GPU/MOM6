@@ -510,7 +510,7 @@ subroutine tracer_hordiff(h, dt, MEKE, VarMix, visc, G, GV, US, CS, Reg, tv, do_
   endif
 
   if (CS%use_neutral_diffusion) then
-    !$omp target update from(h)
+    !$omp target update from(h, khdt_x, khdt_y)
 
     if (CS%show_call_tree) call callTree_waypoint("Calling neutral diffusion coeffs (tracer_hordiff)")
 
@@ -593,6 +593,12 @@ subroutine tracer_hordiff(h, dt, MEKE, VarMix, visc, G, GV, US, CS, Reg, tv, do_
       endif
       call neutral_diffusion(G, GV,  h, Coef_x, Coef_y, I_numitts*dt, Reg, US, CS%neutral_diffusion_CSp)
     enddo ! itt
+
+    ! neutral_diffusion runs on the host and changes the tracers there, but they are copied back
+    ! from the device below, so the device copies must get these values.
+    !$ do m = 1, Reg%ntr
+      !$omp target update to(Reg%Tr(m)%t)
+    !$ enddo
 
   else    ! following if not using neutral diffusion, but instead along-surface diffusion
 
