@@ -412,9 +412,10 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
 
   ! local variables
   real :: sink_dist !< The distance the tracer sinks in a time step [H ~> m or kg m-2].
-  real, dimension(nii,njj) :: &
+  real, dimension(SZI_(G),SZJ_(G)) :: &
     sfc_src, &      !< The time-integrated surface source of the tracer [CU H ~> CU m or CU kg m-2].
-    btm_src, &      !< The time-integrated bottom source of the tracer [CU H ~> CU m or CU kg m-2].
+    btm_src         !< The time-integrated bottom source of the tracer [CU H ~> CU m or CU kg m-2].
+  real, dimension(nii,njj) :: &
     b1, &           !< b1 is used by the tridiagonal solver [H-1 ~> m-1 or m2 kg-1].
     d1              !< d1=1-c1 is used by the tridiagonal solver [nondim].
   real :: c1(nii,njj,SZK_(GV))    !< c1 is used by the tridiagonal solver [nondim].
@@ -458,41 +459,37 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
   !$omp target enter data map(to: btm_flux) if(present(btm_flux))
   !$omp target enter data map(to: btm_reservoir) if(present(btm_reservoir))
 
+  do concurrent (j=js:je, i=is:ie)
+    sfc_src(i,j) = 0.0 ; btm_src(i,j) = 0.0
+  enddo
+  if (present(sfc_flux)) then
+    if (convert_flux) then
+      do concurrent (j=js:je, i=is:ie)
+        sfc_src(i,j) = (sfc_flux(i,j)*dt) * GV%RZ_to_H
+      enddo
+    else
+      do concurrent (j=js:je, i=is:ie)
+        sfc_src(i,j) = sfc_flux(i,j)
+      enddo
+    endif
+  endif
+  if (present(btm_flux)) then
+    if (convert_flux) then
+      do concurrent (j=js:je, i=is:ie)
+        btm_src(i,j) = (btm_flux(i,j)*dt) * GV%kg_m2_to_H
+      enddo
+    else
+      do concurrent (j=js:je, i=is:ie)
+        btm_src(i,j) = btm_flux(i,j)
+      enddo
+    endif
+  endif
+
   ! The global indices are found as ii + (isb - 1) because ifx makes this routine about 20%
   ! slower when they are found as isb + ii - 1.
   do jsb=js,je,njj ; do isb=is,ie,nii
     jeb = min(je, jsb+njj-1) ; ieb = min(ie, isb+nii-1)
     jje = jeb - jsb + 1 ; iie = ieb - isb + 1
-
-    do concurrent (jj=1:jje, ii=1:iie)
-      sfc_src(ii,jj) = 0.0 ; btm_src(ii,jj) = 0.0
-    enddo
-    if (present(sfc_flux)) then
-      if (convert_flux) then
-        do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
-          i = ii + (isb - 1) ; j = jj + (jsb - 1)
-          sfc_src(ii,jj) = (sfc_flux(i,j)*dt) * GV%RZ_to_H
-        enddo
-      else
-        do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
-          i = ii + (isb - 1) ; j = jj + (jsb - 1)
-          sfc_src(ii,jj) = sfc_flux(i,j)
-        enddo
-      endif
-    endif
-    if (present(btm_flux)) then
-      if (convert_flux) then
-        do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
-          i = ii + (isb - 1) ; j = jj + (jsb - 1)
-          btm_src(ii,jj) = (btm_flux(i,j)*dt) * GV%kg_m2_to_H
-        enddo
-      else
-        do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
-          i = ii + (isb - 1) ; j = jj + (jsb - 1)
-          btm_src(ii,jj) = btm_flux(i,j)
-        enddo
-      endif
-    endif
 
     if (present(sink_rate)) then
       ! Find the sinking rates at all interfaces, limiting them if necesary
@@ -545,7 +542,7 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
         b1(ii,jj) = 1.0 / (b_denom_1 + ent(i,j,2))
         d1(ii,jj) = b_denom_1 * b1(ii,jj)
         h_tr = h_old(i,j,1) + h_neglect
-        tr(i,j,1) = (b1(ii,jj)*h_tr)*tr(i,j,1) + b1(ii,jj)*sfc_src(ii,jj)
+        tr(i,j,1) = (b1(ii,jj)*h_tr)*tr(i,j,1) + b1(ii,jj)*sfc_src(i,j)
       enddo
       do concurrent (jj=1:jje) DO_LOCALITY(local(j))
         j = jj + (jsb - 1)
@@ -569,7 +566,7 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
                     h_neglect
         b1(ii,jj) = 1.0 / (b_denom_1 + ent(i,j,nz+1))
         h_tr = h_old(i,j,nz) + h_neglect
-        tr(i,j,nz) = b1(ii,jj) * ((h_tr * tr(i,j,nz) + btm_src(ii,jj)) + &
+        tr(i,j,nz) = b1(ii,jj) * ((h_tr * tr(i,j,nz) + btm_src(i,j)) + &
                                   (ent(i,j,nz) + sink(ii,jj,nz)) * tr(i,j,nz-1))
       enddo
 
@@ -597,7 +594,7 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
         b_denom_1 = h_tr + ent(i,j,1)
         b1(ii,jj) = 1.0 / (b_denom_1 + ent(i,j,2))
         d1(ii,jj) = h_tr * b1(ii,jj)
-        tr(i,j,1) = (b1(ii,jj)*h_tr)*tr(i,j,1) + b1(ii,jj)*sfc_src(ii,jj)
+        tr(i,j,1) = (b1(ii,jj)*h_tr)*tr(i,j,1) + b1(ii,jj)*sfc_src(i,j)
       enddo
       do concurrent (jj=1:jje) DO_LOCALITY(local(j))
         j = jj + (jsb - 1)
@@ -618,7 +615,7 @@ subroutine tracer_vertdiff_Eulerian_block(h_old, ent, dt, tr, G, GV, is, ie, js,
         h_tr = h_old(i,j,nz) + h_neglect
         b_denom_1 = h_tr + d1(ii,jj)*ent(i,j,nz)
         b1(ii,jj) = 1.0 / ( b_denom_1 + ent(i,j,nz+1))
-        tr(i,j,nz) = b1(ii,jj) * (( h_tr * tr(i,j,nz) + btm_src(ii,jj)) + &
+        tr(i,j,nz) = b1(ii,jj) * (( h_tr * tr(i,j,nz) + btm_src(i,j)) + &
                                   ent(i,j,nz) * tr(i,j,nz-1))
       enddo
       do concurrent (jj=1:jje) DO_LOCALITY(local(j))
