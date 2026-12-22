@@ -939,7 +939,8 @@ subroutine ALE_remap_tracers_block(CS, G, GV, h_old, h_new, Reg, nii, njj, dt, P
     slp_b, &      ! Work array for the PLM slopes [CU ~> Conc]
     mslp_b        ! Work array for the monotonized PLM slopes [CU ~> Conc]
   real, dimension(nii,njj,SZK_(GV),2) :: &
-    ppoly_E_b, &  ! Edge values of the reconstructions [CU ~> Conc]
+    ppoly_E_b     ! Edge values of the reconstructions [CU ~> Conc]
+  real, dimension(nii,njj,SZK_(GV),3) :: &
     ppoly_coefs_b ! Coefficients of the reconstructions [CU ~> Conc]
   real, dimension(nii,njj,2*SZK_(GV)+1) :: &
     h_sub_b, &    ! Sub-cell thicknesses [H ~> m or kg m-2]
@@ -1516,7 +1517,8 @@ subroutine ALE_remap_vel_block(CS, GV, isd, ied, jsd, jed, is, ie, js, je, nib, 
     slp_b, &      ! Work array for the PLM slopes [L T-1 ~> m s-1]
     mslp_b        ! Work array for the monotonized PLM slopes [L T-1 ~> m s-1]
   real, dimension(nib,njb,SZK_(GV),2) :: &
-    ppoly_E_b, &  ! Edge values of the reconstructions [L T-1 ~> m s-1]
+    ppoly_E_b     ! Edge values of the reconstructions [L T-1 ~> m s-1]
+  real, dimension(nib,njb,SZK_(GV),3) :: &
     ppoly_coefs_b ! Coefficients of the reconstructions [L T-1 ~> m s-1]
   real, dimension(nib,njb,2*SZK_(GV)+1) :: &
     h_sub_b, &    ! Sub-cell thicknesses [H ~> m or kg m-2]
