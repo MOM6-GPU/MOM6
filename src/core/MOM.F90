@@ -901,7 +901,8 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
 
     ! Update the vertically extensive diagnostic grids so that they are
     ! referenced to the beginning timestep
-    call diag_update_remap_grids(CS%diag, update_intensive = .false., update_extensive = .true. )
+    call diag_update_remap_grids(CS%diag, update_intensive = .false., update_extensive = .true., &
+                                 state_on_device=.true.)
 
     !===========================================================================
     ! This is the first place where the diabatic processes and remapping could occur.
@@ -1364,7 +1365,7 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
     call disable_averaging(CS%diag)
     ! Whenever thickness changes let the diag manager know, target grids
     ! for vertical remapping may need to be regenerated.
-    call diag_update_remap_grids(CS%diag)
+    call diag_update_remap_grids(CS%diag, state_on_device=.true.)
   endif
 
   ! Update porous barrier fractional cell metrics
@@ -1592,7 +1593,7 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
 
   ! Whenever thickness changes let the diag manager know, target grids
   ! for vertical remapping may need to be regenerated.
-  call diag_update_remap_grids(CS%diag)
+  call diag_update_remap_grids(CS%diag, state_on_device=.true.)
 
   if (CS%useMEKE .and. CS%MEKE_in_dynamics) then
     !$omp target update from(u, v, h)
@@ -1768,7 +1769,7 @@ subroutine step_MOM_tracer_dyn(CS, G, GV, US, h, Time_local)
            CS%diag_pre_dyn, CS%diag, CS%t_dyn_rel_adv, CS%tracer_reg)
   ! Rebuild the remap grids now that we've posted the fields which rely on thicknesses
   ! from before the dynamics calls
-  call diag_update_remap_grids(CS%diag)
+  call diag_update_remap_grids(CS%diag, state_on_device=.true.)
 
   call disable_averaging(CS%diag)
   call cpu_clock_end(id_clock_diagnostics) ; call cpu_clock_end(id_clock_other)

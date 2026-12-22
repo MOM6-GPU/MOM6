@@ -37,8 +37,7 @@ type, public :: rho_CS ; private
   type(interp_CS_type) :: interp_CS
 end type rho_CS
 
-public init_coord_rho, set_rho_params, build_rho_column, old_inflate_layers_1d, end_coord_rho
-public build_rho_block
+public init_coord_rho, set_rho_params, build_rho_block, old_inflate_layers_1d, end_coord_rho
 
 contains
 
@@ -90,96 +89,6 @@ subroutine set_rho_params(CS, min_thickness, integrate_downward_for_e, interp_CS
   if (present(interp_CS)) CS%interp_CS = interp_CS
   if (present(ref_pressure)) CS%ref_pressure = ref_pressure
 end subroutine set_rho_params
-
-!> Build a rho coordinate column
-!!
-!! 1. Density profiles are calculated on the source grid.
-!! 2. Positions of target densities (for interfaces) are found by interpolation.
-subroutine build_rho_column(CS, nz, depth, h, T, S, eqn_of_state, z_interface, &
-                            z_rigid_top, eta_orig, h_neglect, h_neglect_edge)
-  type(rho_CS),        intent(in)    :: CS !< coord_rho control structure
-  integer,             intent(in)    :: nz !< Number of levels on source grid (i.e. length of  h, T, S)
-  real,                intent(in)    :: depth !< Depth of ocean bottom (positive downward) [H ~> m or kg m-2]
-  real, dimension(nz), intent(in)    :: h  !< Layer thicknesses [H ~> m or kg m-2]
-  real, dimension(nz), intent(in)    :: T  !< Temperature for source column [C ~> degC]
-  real, dimension(nz), intent(in)    :: S  !< Salinity for source column [S ~> ppt]
-  type(EOS_type),      intent(in)    :: eqn_of_state !< Equation of state structure
-  real, dimension(CS%nk+1), &
-                       intent(inout) :: z_interface !< Absolute positions of interfaces [H ~> m or kg m-2]
-  real, optional,      intent(in)    :: z_rigid_top !< The height of a rigid top (positive upward in the same
-                                             !! units as depth) [H ~> m or kg m-2]
-  real, optional,      intent(in)    :: eta_orig !< The actual original height of the top in the same
-                                                   !! units as depth) [H ~> m or kg m-2]
-  real,                intent(in)    :: h_neglect !< A negligibly small width for the purpose
-                                             !! of cell reconstructions [H ~> m or kg m-2]
-  real,      optional, intent(in)    :: h_neglect_edge !< A negligibly small width for the purpose
-                                             !! of edge value calculations [H ~> m or kg m-2]
-
-  ! Local variables
-  integer :: k, count_nonzero_layers
-  integer, dimension(nz) :: mapping
-  real, dimension(nz) :: pres     ! Pressures used to calculate density [R L2 T-2 ~> Pa]
-  real, dimension(nz) :: h_nv     ! Thicknesses of non-vanishing layers [H ~> m or kg m-2]
-  real, dimension(nz) :: densities ! Layer density [R ~> kg m-3]
-  real, dimension(nz+1) :: xTmp   ! Temporary positions [H ~> m or kg m-2]
-  real, dimension(CS%nk) :: h_new ! New thicknesses [H ~> m or kg m-2]
-  real, dimension(CS%nk+1) :: x1  ! Interface heights [H ~> m or kg m-2]
-
-  ! Construct source column with vanished layers removed (stored in h_nv)
-  call copy_finite_thicknesses(nz, h, CS%min_thickness, count_nonzero_layers, h_nv, mapping)
-
-  if (count_nonzero_layers > 1) then
-    xTmp(1) = 0.0
-    do k = 1,count_nonzero_layers
-      xTmp(k+1) = xTmp(k) + h_nv(k)
-    enddo
-
-    ! Compute densities on source column
-    pres(:) = CS%ref_pressure
-    call calculate_density(T, S, pres, densities, eqn_of_state)
-    do k = 1,count_nonzero_layers
-      densities(k) = densities(mapping(k))
-    enddo
-
-    ! Based on source column density profile, interpolate to generate a new grid
-    call build_and_interpolate_grid(CS%interp_CS, densities, count_nonzero_layers, &
-                                    h_nv, xTmp, CS%target_density, CS%nk, h_new, &
-                                    x1, h_neglect, h_neglect_edge)
-
-    ! Inflate vanished layers
-    call old_inflate_layers_1d(CS%min_thickness, CS%nk, h_new)
-
-    ! Comment: The following adjustment of h_new, and re-calculation of h_new via x1 needs to be removed
-    x1(1) = 0.0 ; do k = 1,CS%nk ; x1(k+1) = x1(k) + h_new(k) ; enddo
-    do k = 1,CS%nk
-      h_new(k) = x1(k+1) - x1(k)
-    enddo
-
-  else ! count_nonzero_layers <= 1
-    if (nz == CS%nk) then
-      h_new(:) = h(:) ! This keeps old behavior
-    else
-      h_new(:) = 0.
-      h_new(1) = h(1)
-    endif
-  endif
-
-  ! Return interface positions
-  if (CS%integrate_downward_for_e) then
-    ! Remapping is defined integrating from zero
-    z_interface(1) = 0.
-    do k = 1,CS%nk
-      z_interface(k+1) = z_interface(k) - h_new(k)
-    enddo
-  else
-    ! The rest of the model defines grids integrating up from the bottom
-    z_interface(CS%nk+1) = -depth
-    do k = CS%nk,1,-1
-      z_interface(k) = z_interface(k+1) + h_new(k)
-    enddo
-  endif
-
-end subroutine build_rho_column
 
 !> Build rho coordinate columns for a block of columns
 !!
@@ -478,6 +387,9 @@ subroutine build_rho_column_iteratively(CS, remapCS, nz, depth, h, T, S, eqn_of_
 end subroutine build_rho_column_iteratively
 
 !> Copy column thicknesses with vanished layers removed
+!!
+!! This should be replaced with copy_finite_thicknesses_block.  It is only here because
+!! build_rho_column_iteratively uses it.
 subroutine copy_finite_thicknesses(nk, h_in, thresh, nout, h_out, mapping)
   integer,                intent(in)  :: nk      !< Number of layer for h_in, T_in, S_in
   real, dimension(nk),    intent(in)  :: h_in    !< Thickness of input column [H ~> m or kg m-2] or [Z ~> m]
