@@ -3725,7 +3725,6 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
     call callTree_waypoint("Calling adjustGridForIntegrity() to remap initial conditions (initialize_MOM)")
     call adjustGridForIntegrity(CS%ALE_CSp, G, GV, CS%h )
     if (allocated(CS%tv%SpV_avg)) call calc_derived_thermo(CS%tv, CS%h, G, GV, US, halo=1)
-    call pre_ALE_adjustments(G, GV, US, CS%h, CS%tv, CS%tracer_Reg, CS%ALE_CSp, CS%u, CS%v)
 
     call callTree_waypoint("Calling ALE_regrid() to remap initial conditions (initialize_MOM)")
     ! The initial state is on the host, but the ALE routines use the device copies of mapped arrays.
@@ -3734,6 +3733,7 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
     !$ do m=1,ntr
       !$omp target update to(CS%tracer_Reg%Tr(m)%t)
     !$ enddo
+    call pre_ALE_adjustments(G, GV, US, CS%h, CS%tv, CS%tracer_Reg, CS%ALE_CSp, CS%u, CS%v)
     allocate(h_new(isd:ied, jsd:jed, nz), source=0.0)
     allocate(dzRegrid(isd:ied, jsd:jed, nz+1), source=0.0)
     allocate(PCM_cell(isd:ied, jsd:jed, nz), source=.false.)

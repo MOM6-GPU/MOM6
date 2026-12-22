@@ -560,7 +560,7 @@ subroutine pre_ALE_adjustments(G, GV, US, h, tv, Reg, CS, u, v)
 
   ! Do column-wise convective adjustment.
   ! Tracers and velocities should probably also undergo consistent adjustments.
-  if (CS%do_conv_adj) call convective_adjustment(G, GV, h, tv)
+  if (CS%do_conv_adj) call convective_adjustment(CS%regridCS, G, GV, h, tv)
 
   if (CS%use_hybgen_unmix) then
     ntr = 0 ; if (associated(Reg)) ntr = Reg%ntr
@@ -569,14 +569,13 @@ subroutine pre_ALE_adjustments(G, GV, US, h, tv, Reg, CS, u, v)
 
 end subroutine pre_ALE_adjustments
 
-!> Returns true if pre_ALE_adjustments may change the thicknesses or tracers.  This is only needed to
+!> Returns true if pre_ALE_adjustments may change the thicknesses or tracers on the host.  This is only needed to
 !! decide whether the GPU-CPU data transfers around pre_ALE_adjustments are needed, and it gets around
-!! the privacy of the do_conv_adj and use_hybgen_unmix flags.  Remove it once convective_adjustment
-!! and hybgen_unmix are on the device.
+!! the privacy of the use_hybgen_unmix flag.  Remove it once hybgen_unmix is on the device.
 logical function pre_ALE_adjusts_state(CS)
   type(ALE_CS), pointer :: CS  !< Regridding parameters and options
 
-  pre_ALE_adjusts_state = CS%do_conv_adj .or. CS%use_hybgen_unmix
+  pre_ALE_adjusts_state = CS%use_hybgen_unmix
 end function pre_ALE_adjusts_state
 
 !> Takes care of building a new grid. The creation of the new grid can be based on z coordinates,
@@ -802,7 +801,7 @@ subroutine ALE_regrid_accelerated(CS, G, GV, US, h, tv, n_itt, u, v, OBC, Reg, d
     call do_group_pass(pass_T_S_h, G%domain)
 
     ! generate new grid
-    if (CS%do_conv_adj) call convective_adjustment(G, GV, h_loc, tv_local)
+    if (CS%do_conv_adj) call convective_adjustment(CS%regridCS, G, GV, h_loc, tv_local)
 
     ! Update the layer specific volumes if necessary
     if (allocated(tv_local%SpV_avg)) call calc_derived_thermo(tv_local, h, G, GV, US, halo=1)
