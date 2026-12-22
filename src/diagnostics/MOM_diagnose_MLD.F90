@@ -239,16 +239,14 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
     do concurrent (jj=1:jje) DO_LOCALITY(local(j,k))
       j = jsb + jj - 1
       do k=2,nz
-        do concurrent (ii=1:iie)
+        do concurrent (ii=1:iie) DO_LOCALITY(local(i,ddRho,aFac))
+          i = isb + ii - 1
           dZm1(ii,jj) = dZ(ii,jj) ! Depth of center of layer K-1
           dZ(ii,jj) = dZ(ii,jj) + 0.5 * ( dZ_3d(ii,jj,k) + dZ_3d(ii,jj,k-1) ) ! Depth of center of layer K
-        enddo
 
-        ! Prepare to calculate stratification, N2, immediately below the mixed layer by finding
-        ! the cells that extend over at least dz_subML.
-        if (id_N2>0) then
-          do concurrent (ii=1:iie) DO_LOCALITY(local(i))
-            i = isb + ii - 1
+          ! Prepare to calculate stratification, N2, immediately below the mixed layer by finding
+          ! the cells that extend over at least dz_subML.
+          if (id_N2>0) then
             if (MLD(i,j) == 0.0) then  ! Still in the mixed layer.
               H_subML(ii,jj) = H_subML(ii,jj) + h(i,j,k)
             elseif (.not.N2_region_set(ii,jj)) then
@@ -268,12 +266,9 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
                 N2_region_set(ii,jj) = .true.
               endif
             endif
-          enddo ! i-loop
-        endif ! id_N2>0
+          endif ! id_N2>0
 
-        ! Mixed-layer depth, using sigma-0 (surface reference pressure)
-        do concurrent (ii=1:iie) DO_LOCALITY(local(i,ddRho,aFac))
-          i = isb + ii - 1
+          ! Mixed-layer depth, using sigma-0 (surface reference pressure)
           deltaRhoAtKm1(ii,jj) = deltaRhoAtK(ii,jj) ! Store value from previous iteration of K
           deltaRhoAtK(ii,jj) = rho_MLD(ii,jj,k) - rhoSurf(ii,jj) ! Density difference between layer K and surface
           ddRho = deltaRhoAtK(ii,jj) - deltaRhoAtKm1(ii,jj)
@@ -285,12 +280,12 @@ subroutine diagnoseMLDbyDensityDifference_block(id_MLD, h, tv, densityDiff, G, G
           if (id_SQ > 0) MLD2(i,j) = MLD(i,j)**2
         enddo ! i-loop
       enddo ! k-loop
-      do concurrent (ii=1:iie) DO_LOCALITY(local(i))
-        i = isb + ii - 1
-        if ((MLD(i,j) == 0.) .and. (deltaRhoAtK(ii,jj) < densityDiff)) &
-          MLD(i,j) = dZ(ii,jj) ! Mixing goes to the bottom
-      enddo
     enddo ! j-loop
+    do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i,j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      if ((MLD(i,j) == 0.) .and. (deltaRhoAtK(ii,jj) < densityDiff)) &
+        MLD(i,j) = dZ(ii,jj) ! Mixing goes to the bottom
+    enddo
 
     if (id_N2>0) then  ! Now actually calculate stratification, N2, below the mixed layer.
       do concurrent (jj=1:jje, ii=1:iie)
