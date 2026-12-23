@@ -749,19 +749,16 @@ subroutine calculate_tidal_mixing(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rho_
       !$omp target update from(Kd_lay) if (present(Kd_lay))
       !$omp target update from(Kd_int) if (present(Kd_int))
       !$omp target update from(Kv) if (associated(Kv))
+      !$omp target update from(CS%dd%Kd_itidal) if (allocated(CS%dd%Kd_itidal))
       call calculate_CVMix_tidal(dz, jsb, jeb, isb, ieb, nii, njj, N2_int, G, GV, US, CS, Kv, &
                                  Kd_lay=Kd_lay, Kd_int=Kd_int)
+      !$omp target update to(CS%dd%Kd_itidal) if (allocated(CS%dd%Kd_itidal))
       !$omp target update to(Kv) if (associated(Kv))
       !$omp target update to(Kd_lay) if (present(Kd_lay))
       !$omp target update to(Kd_int) if (present(Kd_int))
     else
-      !$omp target update from(dz, N2_bot, Rho_bot, N2_lay, TKE_to_Kd, max_TKE)
-      !$omp target update from(Kd_lay) if (present(Kd_lay))
-      !$omp target update from(Kd_int) if (present(Kd_int))
       call add_int_tide_diffusivity(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rho_bot, N2_lay, TKE_to_Kd, max_TKE, &
                                     G, GV, US, CS, Kd_max, Kd_lay, Kd_int, VBF)
-      !$omp target update to(Kd_lay) if (present(Kd_lay))
-      !$omp target update to(Kd_int) if (present(Kd_int))
     endif
   endif
 end subroutine calculate_tidal_mixing
@@ -1112,12 +1109,17 @@ subroutine add_int_tide_diffusivity(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rh
 
   if (.not.(CS%Int_tide_dissipation .or. CS%Lee_wave_dissipation)) return
 
-  do jj=1,jje ; do ii=1,iie
+  !$omp target enter data map(alloc: dztot, dztot_WKB, TKE_itidal_bot, TKE_Niku_bot, TKE_lowmode_bot, &
+  !$omp   Inv_int, Inv_int_lee, Inv_int_low, z0_Polzin_scaled, N2_meanz, TKE_itidal_rem, TKE_Niku_rem, &
+  !$omp   TKE_lowmode_rem, z_from_bot, z_from_bot_WKB)
+
+  do concurrent (jj=1:jje, ii=1:iie)
     dztot(ii,jj) = 0.0 ; Inv_int(ii,jj) = 0.0 ; Inv_int_lee(ii,jj) = 0.0 ; Inv_int_low(ii,jj) = 0.0
-  enddo ; enddo
-  do jj=1,jje
+  enddo
+  do concurrent (jj=1:jje) DO_LOCALITY(local(j, k))
     j = jsb+jj-1
-    do k=1,nz ; do ii=1,iie ; i = isb+ii-1
+    do k=1,nz ; do concurrent (ii=1:iie) DO_LOCALITY(local(i))
+      i = isb+ii-1
       dztot(ii,jj) = dztot(ii,jj) + dz(i,j,k)
     enddo ; enddo
   enddo
@@ -1132,6 +1134,9 @@ subroutine add_int_tide_diffusivity(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rh
   ! Calculate parameters for vertical structure of dissipation
   ! Simmons:
   if ( use_Simmons ) then
+    ! TODO: Port the Simmons profile.  It uses exp(), which can differ between the host and the device.
+    !$omp target update from(dz, N2_bot, dztot, Inv_int, Inv_int_lee, Inv_int_low)
+    !$omp target update from(CS%dd%N2_bot) if (allocated(CS%dd%N2_bot))
     Izeta = 1.0 / max(CS%Int_tide_decay_scale, GV%dz_subroundoff)
     Izeta_lee = 1.0 / max(CS%Int_tide_decay_scale*CS%Decay_scale_factor_lee, GV%dz_subroundoff)
     do jj=1,jje ; do ii=1,iie ; j = jsb+jj-1 ; i = isb+ii-1
@@ -1155,19 +1160,23 @@ subroutine add_int_tide_diffusivity(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rh
       endif
       z_from_bot(ii,jj) = dz(i,j,nz)
     enddo ; enddo
+    !$omp target update to(CS%Nb, Inv_int, Inv_int_lee, Inv_int_low, z_from_bot)
+    !$omp target update to(CS%dd%N2_bot) if (allocated(CS%dd%N2_bot))
   endif ! Simmons
 
   ! Polzin:
   if ( use_Polzin ) then
     ! WKB scaling of the vertical coordinate
-    do jj=1,jje ; do ii=1,iie ; N2_meanz(ii,jj) = 0.0 ; enddo ; enddo
-    do jj=1,jje
+    do concurrent (jj=1:jje, ii=1:iie) ; N2_meanz(ii,jj) = 0.0 ; enddo
+    do concurrent (jj=1:jje) DO_LOCALITY(local(j, k))
       j = jsb+jj-1
-      do k=1,nz ; do ii=1,iie ; i = isb+ii-1
+      do k=1,nz ; do concurrent (ii=1:iie) DO_LOCALITY(local(i))
+        i = isb+ii-1
         N2_meanz(ii,jj) = N2_meanz(ii,jj) + N2_lay(ii,jj,k) * dz(i,j,k)
       enddo ; enddo
     enddo
-    do jj=1,jje ; do ii=1,iie ; j = jsb+jj-1 ; i = isb+ii-1
+    do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j, z0_Polzin, z0Ps_num, z0Ps_denom))
+      j = jsb+jj-1 ; i = isb+ii-1
       N2_meanz(ii,jj) = N2_meanz(ii,jj) / (dztot(ii,jj) + GV%dz_subroundoff)
       if (allocated(CS%dd%N2_meanz)) &
         CS%dd%N2_meanz(i,j) = N2_meanz(ii,jj)
@@ -1268,21 +1277,24 @@ subroutine add_int_tide_diffusivity(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rh
           z_from_bot_WKB(ii,jj) = dz(i,j,nz) * N2_lay(ii,jj,nz) / N2_meanz(ii,jj)
         else ; z_from_bot_WKB(ii,jj) = 0 ; endif
       endif
-    enddo ; enddo
+    enddo
   endif  ! Polzin
 
   ! Calculate/get dissipation values at bottom
   ! Both Polzin and Simmons:
   if (CS%Lowmode_itidal_dissipation) then
     ! Dissipation of propagating internal tide (baroclinic low modes; rays) (BDM)
+    ! TODO: Move this loop to the device once MOM_internal_tides is ported.
     do jj=1,jje ; do ii=1,iie ; j = jsb+jj-1 ; i = isb+ii-1
       ! get loss rate due to wave drag on low modes (already multiplied by q)
       call get_lowmode_loss(i,j,G,CS%int_tide_CSp,"WaveDrag",TKE_lowmode_tot)
       TKE_lowmode_bot(ii,jj) = CS%Mu_itides * GV%RZ_to_H * TKE_lowmode_tot
     enddo ; enddo
+    !$omp target update to(TKE_lowmode_bot)
   endif
 
-  do jj=1,jje ; do ii=1,iie ; j = jsb+jj-1 ; i = isb+ii-1
+  do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+    j = jsb+jj-1 ; i = isb+ii-1
     ! Dissipation of locally trapped internal tide (non-propagating high modes)
     if (GV%Boussinesq .or. GV%semi_Boussinesq) then
       TKE_itidal_bot(ii,jj) = min(GV%Z_to_H*CS%TKE_itidal(i,j)*CS%Nb(i,j), CS%TKE_itide_max)
@@ -1306,11 +1318,23 @@ subroutine add_int_tide_diffusivity(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rh
 
     if (allocated(CS%dd%Fl_itidal)) &
       CS%dd%Fl_itidal(i,j,nz) = TKE_itidal_rem(ii,jj) !why is this here? BDM
-  enddo ; enddo
+  enddo
 
   ! Estimate the work that would be done by mixing in each layer.
   ! Simmons:
   if ( use_Simmons ) then
+    !$omp target update from(TKE_to_Kd, max_TKE, Inv_int, Inv_int_lee, Inv_int_low, z_from_bot, &
+    !$omp   TKE_itidal_bot, TKE_Niku_bot, TKE_lowmode_bot, TKE_itidal_rem, TKE_Niku_rem, TKE_lowmode_rem)
+    !$omp target update from(Kd_lay) if (present(Kd_lay))
+    !$omp target update from(Kd_int) if (present(Kd_int))
+    !$omp target update from(CS%dd%Kd_itidal) if (allocated(CS%dd%Kd_itidal))
+    !$omp target update from(CS%dd%Kd_Itidal_work) if (allocated(CS%dd%Kd_Itidal_work))
+    !$omp target update from(CS%dd%Fl_itidal) if (allocated(CS%dd%Fl_itidal))
+    !$omp target update from(CS%dd%Kd_Niku) if (allocated(CS%dd%Kd_Niku))
+    !$omp target update from(CS%dd%Kd_Niku_work) if (allocated(CS%dd%Kd_Niku_work))
+    !$omp target update from(CS%dd%Kd_lowmode) if (allocated(CS%dd%Kd_lowmode))
+    !$omp target update from(CS%dd%Kd_Lowmode_work) if (allocated(CS%dd%Kd_Lowmode_work))
+    !$omp target update from(CS%dd%Fl_lowmode) if (allocated(CS%dd%Fl_lowmode))
     do jj=1,jje ; j = jsb+jj-1 ; do k=nz-1,2,-1 ; do ii=1,iie ; i = isb+ii-1
       if (max_TKE(ii,jj,k) <= 0.0) cycle
       z_from_bot(ii,jj) = z_from_bot(ii,jj) + dz(i,j,k)
@@ -1410,13 +1434,30 @@ subroutine add_int_tide_diffusivity(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rh
       if (allocated(CS%dd%Fl_lowmode)) &
         CS%dd%Fl_lowmode(i,j,k) = TKE_lowmode_rem(ii,jj)
     enddo ; enddo ; enddo
+    !$omp target update to(z_from_bot, TKE_itidal_rem, TKE_Niku_rem, TKE_lowmode_rem)
+    !$omp target update to(Kd_lay) if (present(Kd_lay))
+    !$omp target update to(Kd_int) if (present(Kd_int))
+    !$omp target update to(CS%dd%Kd_itidal) if (allocated(CS%dd%Kd_itidal))
+    !$omp target update to(CS%dd%Kd_Itidal_work) if (allocated(CS%dd%Kd_Itidal_work))
+    !$omp target update to(CS%dd%Fl_itidal) if (allocated(CS%dd%Fl_itidal))
+    !$omp target update to(CS%dd%Kd_Niku) if (allocated(CS%dd%Kd_Niku))
+    !$omp target update to(CS%dd%Kd_Niku_work) if (allocated(CS%dd%Kd_Niku_work))
+    !$omp target update to(CS%dd%Kd_lowmode) if (allocated(CS%dd%Kd_lowmode))
+    !$omp target update to(CS%dd%Kd_Lowmode_work) if (allocated(CS%dd%Kd_Lowmode_work))
+    !$omp target update to(CS%dd%Fl_lowmode) if (allocated(CS%dd%Fl_lowmode))
   endif ! Simmons
 
   ! Polzin:
   if ( use_Polzin ) then
-    do jj=1,jje
+    !$omp target enter data map(to: VBF)
+    !$omp target enter data map(to: VBF%Kd_itides) if (associated(VBF%Kd_itides))
+    !$omp target enter data map(to: VBF%Kd_Niku) if (associated(VBF%Kd_Niku))
+    !$omp target enter data map(to: VBF%Kd_lowmode) if (associated(VBF%Kd_lowmode))
+    do concurrent (jj=1:jje) DO_LOCALITY(local(j, k))
       j = jsb+jj-1
-      do k=nz-1,2,-1 ; do ii=1,iie ; i = isb+ii-1
+      do k=nz-1,2,-1 ; do concurrent (ii=1:iie) DO_LOCALITY(local(i, z0_psl, TKE_frac_top, TKE_frac_top_lee)) &
+          DO_LOCALITY(local(TKE_frac_top_lowmode, TKE_itide_lay, TKE_Niku_lay, TKE_lowmode_lay, frac_used, Kd_add))
+        i = isb+ii-1
         if (max_TKE(ii,jj,k) <= 0.0) cycle
         z_from_bot(ii,jj) = z_from_bot(ii,jj) + dz(i,j,k)
         if (CS%tidal_answer_date < 20190101) then
@@ -1526,7 +1567,15 @@ subroutine add_int_tide_diffusivity(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rh
 
       enddo ; enddo
     enddo
+    !$omp target exit data map(from: VBF%Kd_itides) if (associated(VBF%Kd_itides))
+    !$omp target exit data map(from: VBF%Kd_Niku) if (associated(VBF%Kd_Niku))
+    !$omp target exit data map(from: VBF%Kd_lowmode) if (associated(VBF%Kd_lowmode))
+    !$omp target exit data map(release: VBF)
   endif ! Polzin
+
+  !$omp target exit data map(release: dztot, dztot_WKB, TKE_itidal_bot, TKE_Niku_bot, TKE_lowmode_bot, &
+  !$omp   Inv_int, Inv_int_lee, Inv_int_low, z0_Polzin_scaled, N2_meanz, TKE_itidal_rem, TKE_Niku_rem, &
+  !$omp   TKE_lowmode_rem, z_from_bot, z_from_bot_WKB)
 
 end subroutine add_int_tide_diffusivity
 
@@ -1537,27 +1586,75 @@ subroutine setup_tidal_diagnostics(G, GV, CS)
   type(tidal_mixing_cs),   intent(inout) :: CS !< The control structure for this module
 
   ! local
-  integer :: isd, ied, jsd, jed, nz
+  integer :: i, j, k, isd, ied, jsd, jed, nz
 
   isd = G%isd ; ied = G%ied ; jsd = G%jsd ; jed = G%jed ; nz = GV%ke
 
-  if ((CS%id_Kd_itidal > 0) .or. (CS%id_Kd_Itidal_work > 0)) &
-    allocate(CS%dd%Kd_itidal(isd:ied,jsd:jed,nz+1), source=0.0)
-  if ((CS%id_Kd_lowmode > 0) .or. (CS%id_Kd_lowmode_work > 0)) &
-    allocate(CS%dd%Kd_lowmode(isd:ied,jsd:jed,nz+1), source=0.0)
-  if (CS%id_Fl_itidal > 0) allocate(CS%dd%Fl_itidal(isd:ied,jsd:jed,nz+1), source=0.0)
-  if (CS%id_Fl_lowmode > 0) allocate(CS%dd%Fl_lowmode(isd:ied,jsd:jed,nz+1), source=0.0)
-  if (CS%id_Polzin_decay_scale > 0) allocate(CS%dd%Polzin_decay_scale(isd:ied,jsd:jed), source=0.0)
-  if (CS%id_N2_bot > 0) allocate(CS%dd%N2_bot(isd:ied,jsd:jed), source=0.0)
-  if (CS%id_N2_meanz > 0) allocate(CS%dd%N2_meanz(isd:ied,jsd:jed), source=0.0)
-  if (CS%id_Polzin_decay_scale_scaled > 0) &
-    allocate(CS%dd%Polzin_decay_scale_scaled(isd:ied,jsd:jed), source=0.0)
-  if ((CS%id_Kd_Niku > 0) .or. (CS%id_Kd_Niku_work > 0)) &
-    allocate(CS%dd%Kd_Niku(isd:ied,jsd:jed,nz+1), source=0.0)
-  if (CS%id_Kd_Niku_work > 0) allocate(CS%dd%Kd_Niku_work(isd:ied,jsd:jed,nz), source=0.0)
-  if (CS%id_Kd_Itidal_work > 0) allocate(CS%dd%Kd_Itidal_work(isd:ied,jsd:jed,nz), source=0.0)
-  if (CS%id_Kd_Lowmode_Work > 0) allocate(CS%dd%Kd_Lowmode_Work(isd:ied,jsd:jed,nz), source=0.0)
-  if (CS%id_TKE_itidal > 0) allocate(CS%dd%TKE_Itidal_used(isd:ied,jsd:jed), source=0.)
+  if ((CS%id_Kd_itidal > 0) .or. (CS%id_Kd_Itidal_work > 0)) then
+    allocate(CS%dd%Kd_itidal(isd:ied,jsd:jed,nz+1))
+    !$omp target enter data map(alloc: CS%dd%Kd_itidal)
+    do concurrent (K=1:nz+1, j=jsd:jed, i=isd:ied) ; CS%dd%Kd_itidal(i,j,K) = 0.0 ; enddo
+  endif
+  if ((CS%id_Kd_lowmode > 0) .or. (CS%id_Kd_lowmode_work > 0)) then
+    allocate(CS%dd%Kd_lowmode(isd:ied,jsd:jed,nz+1))
+    !$omp target enter data map(alloc: CS%dd%Kd_lowmode)
+    do concurrent (K=1:nz+1, j=jsd:jed, i=isd:ied) ; CS%dd%Kd_lowmode(i,j,K) = 0.0 ; enddo
+  endif
+  if (CS%id_Fl_itidal > 0) then
+    allocate(CS%dd%Fl_itidal(isd:ied,jsd:jed,nz+1))
+    !$omp target enter data map(alloc: CS%dd%Fl_itidal)
+    do concurrent (K=1:nz+1, j=jsd:jed, i=isd:ied) ; CS%dd%Fl_itidal(i,j,K) = 0.0 ; enddo
+  endif
+  if (CS%id_Fl_lowmode > 0) then
+    allocate(CS%dd%Fl_lowmode(isd:ied,jsd:jed,nz+1))
+    !$omp target enter data map(alloc: CS%dd%Fl_lowmode)
+    do concurrent (K=1:nz+1, j=jsd:jed, i=isd:ied) ; CS%dd%Fl_lowmode(i,j,K) = 0.0 ; enddo
+  endif
+  if (CS%id_Polzin_decay_scale > 0) then
+    allocate(CS%dd%Polzin_decay_scale(isd:ied,jsd:jed))
+    !$omp target enter data map(alloc: CS%dd%Polzin_decay_scale)
+    do concurrent (j=jsd:jed, i=isd:ied) ; CS%dd%Polzin_decay_scale(i,j) = 0.0 ; enddo
+  endif
+  if (CS%id_N2_bot > 0) then
+    allocate(CS%dd%N2_bot(isd:ied,jsd:jed))
+    !$omp target enter data map(alloc: CS%dd%N2_bot)
+    do concurrent (j=jsd:jed, i=isd:ied) ; CS%dd%N2_bot(i,j) = 0.0 ; enddo
+  endif
+  if (CS%id_N2_meanz > 0) then
+    allocate(CS%dd%N2_meanz(isd:ied,jsd:jed))
+    !$omp target enter data map(alloc: CS%dd%N2_meanz)
+    do concurrent (j=jsd:jed, i=isd:ied) ; CS%dd%N2_meanz(i,j) = 0.0 ; enddo
+  endif
+  if (CS%id_Polzin_decay_scale_scaled > 0) then
+    allocate(CS%dd%Polzin_decay_scale_scaled(isd:ied,jsd:jed))
+    !$omp target enter data map(alloc: CS%dd%Polzin_decay_scale_scaled)
+    do concurrent (j=jsd:jed, i=isd:ied) ; CS%dd%Polzin_decay_scale_scaled(i,j) = 0.0 ; enddo
+  endif
+  if ((CS%id_Kd_Niku > 0) .or. (CS%id_Kd_Niku_work > 0)) then
+    allocate(CS%dd%Kd_Niku(isd:ied,jsd:jed,nz+1))
+    !$omp target enter data map(alloc: CS%dd%Kd_Niku)
+    do concurrent (K=1:nz+1, j=jsd:jed, i=isd:ied) ; CS%dd%Kd_Niku(i,j,K) = 0.0 ; enddo
+  endif
+  if (CS%id_Kd_Niku_work > 0) then
+    allocate(CS%dd%Kd_Niku_work(isd:ied,jsd:jed,nz))
+    !$omp target enter data map(alloc: CS%dd%Kd_Niku_work)
+    do concurrent (k=1:nz, j=jsd:jed, i=isd:ied) ; CS%dd%Kd_Niku_work(i,j,k) = 0.0 ; enddo
+  endif
+  if (CS%id_Kd_Itidal_work > 0) then
+    allocate(CS%dd%Kd_Itidal_work(isd:ied,jsd:jed,nz))
+    !$omp target enter data map(alloc: CS%dd%Kd_Itidal_work)
+    do concurrent (k=1:nz, j=jsd:jed, i=isd:ied) ; CS%dd%Kd_Itidal_work(i,j,k) = 0.0 ; enddo
+  endif
+  if (CS%id_Kd_Lowmode_Work > 0) then
+    allocate(CS%dd%Kd_Lowmode_Work(isd:ied,jsd:jed,nz))
+    !$omp target enter data map(alloc: CS%dd%Kd_Lowmode_Work)
+    do concurrent (k=1:nz, j=jsd:jed, i=isd:ied) ; CS%dd%Kd_Lowmode_Work(i,j,k) = 0.0 ; enddo
+  endif
+  if (CS%id_TKE_itidal > 0) then
+    allocate(CS%dd%TKE_Itidal_used(isd:ied,jsd:jed))
+    !$omp target enter data map(alloc: CS%dd%TKE_Itidal_used)
+    do concurrent (j=jsd:jed, i=isd:ied) ; CS%dd%TKE_Itidal_used(i,j) = 0.0 ; enddo
+  endif
   ! additional diags for CVMix
   if (CS%id_N2_int > 0) allocate(CS%dd%N2_int(isd:ied,jsd:jed,nz+1), source=0.0)
   if (CS%id_Simmons_coeff > 0) then
@@ -1593,6 +1690,20 @@ subroutine post_tidal_diagnostics(G, GV, h ,CS)
   type(tidal_mixing_cs),    intent(inout) :: CS !< The control structure for this module
 
   if (CS%Int_tide_dissipation .or. CS%Lee_wave_dissipation .or. CS%Lowmode_itidal_dissipation) then
+    !$omp target update from(CS%dd%TKE_itidal_used) if (CS%id_TKE_itidal > 0)
+    !$omp target update from(CS%Nb) if (CS%id_Nb > 0)
+    !$omp target update from(CS%dd%N2_bot) if (CS%id_N2_bot > 0)
+    !$omp target update from(CS%dd%N2_meanz) if (CS%id_N2_meanz > 0)
+    !$omp target update from(CS%dd%Fl_itidal) if (CS%id_Fl_itidal > 0)
+    !$omp target update from(CS%dd%Kd_itidal) if (CS%id_Kd_itidal > 0)
+    !$omp target update from(CS%dd%Kd_Niku) if (CS%id_Kd_Niku > 0)
+    !$omp target update from(CS%dd%Kd_lowmode) if (CS%id_Kd_lowmode > 0)
+    !$omp target update from(CS%dd%Fl_lowmode) if (CS%id_Fl_lowmode > 0)
+    !$omp target update from(CS%dd%Kd_Itidal_Work) if (CS%id_Kd_Itidal_Work > 0)
+    !$omp target update from(CS%dd%Kd_Niku_Work) if (CS%id_Kd_Niku_Work > 0)
+    !$omp target update from(CS%dd%Kd_Lowmode_Work) if (CS%id_Kd_Lowmode_Work > 0)
+    !$omp target update from(CS%dd%Polzin_decay_scale) if (CS%id_Polzin_decay_scale > 0)
+    !$omp target update from(CS%dd%Polzin_decay_scale_scaled) if (CS%id_Polzin_decay_scale_scaled > 0)
     if (CS%id_TKE_itidal  > 0) call post_data(CS%id_TKE_itidal,  CS%dd%TKE_itidal_used, CS%diag)
     if (CS%id_TKE_leewave > 0) call post_data(CS%id_TKE_leewave, CS%TKE_Niku,        CS%diag)
     if (CS%id_Nb          > 0) call post_data(CS%id_Nb,      CS%Nb,      CS%diag)
@@ -1623,18 +1734,31 @@ subroutine post_tidal_diagnostics(G, GV, h ,CS)
       call post_data(CS%id_Polzin_decay_scale_scaled, CS%dd%Polzin_decay_scale_scaled, CS%diag)
   endif
 
+  !$omp target exit data map(delete: CS%dd%Kd_itidal) if (allocated(CS%dd%Kd_itidal))
   if (allocated(CS%dd%Kd_itidal)) deallocate(CS%dd%Kd_itidal)
+  !$omp target exit data map(delete: CS%dd%Kd_lowmode) if (allocated(CS%dd%Kd_lowmode))
   if (allocated(CS%dd%Kd_lowmode)) deallocate(CS%dd%Kd_lowmode)
+  !$omp target exit data map(delete: CS%dd%Fl_itidal) if (allocated(CS%dd%Fl_itidal))
   if (allocated(CS%dd%Fl_itidal)) deallocate(CS%dd%Fl_itidal)
+  !$omp target exit data map(delete: CS%dd%Fl_lowmode) if (allocated(CS%dd%Fl_lowmode))
   if (allocated(CS%dd%Fl_lowmode)) deallocate(CS%dd%Fl_lowmode)
+  !$omp target exit data map(delete: CS%dd%Polzin_decay_scale) if (allocated(CS%dd%Polzin_decay_scale))
   if (allocated(CS%dd%Polzin_decay_scale)) deallocate(CS%dd%Polzin_decay_scale)
+  !$omp target exit data map(delete: CS%dd%Polzin_decay_scale_scaled) if (allocated(CS%dd%Polzin_decay_scale_scaled))
   if (allocated(CS%dd%Polzin_decay_scale_scaled)) deallocate(CS%dd%Polzin_decay_scale_scaled)
+  !$omp target exit data map(delete: CS%dd%N2_bot) if (allocated(CS%dd%N2_bot))
   if (allocated(CS%dd%N2_bot)) deallocate(CS%dd%N2_bot)
+  !$omp target exit data map(delete: CS%dd%N2_meanz) if (allocated(CS%dd%N2_meanz))
   if (allocated(CS%dd%N2_meanz)) deallocate(CS%dd%N2_meanz)
+  !$omp target exit data map(delete: CS%dd%Kd_Niku) if (allocated(CS%dd%Kd_Niku))
   if (allocated(CS%dd%Kd_Niku)) deallocate(CS%dd%Kd_Niku)
+  !$omp target exit data map(delete: CS%dd%Kd_Niku_work) if (allocated(CS%dd%Kd_Niku_work))
   if (allocated(CS%dd%Kd_Niku_work)) deallocate(CS%dd%Kd_Niku_work)
+  !$omp target exit data map(delete: CS%dd%Kd_Itidal_Work) if (allocated(CS%dd%Kd_Itidal_Work))
   if (allocated(CS%dd%Kd_Itidal_Work))  deallocate(CS%dd%Kd_Itidal_Work)
+  !$omp target exit data map(delete: CS%dd%Kd_Lowmode_Work) if (allocated(CS%dd%Kd_Lowmode_Work))
   if (allocated(CS%dd%Kd_Lowmode_Work)) deallocate(CS%dd%Kd_Lowmode_Work)
+  !$omp target exit data map(delete: CS%dd%TKE_itidal_used) if (allocated(CS%dd%TKE_itidal_used))
   if (allocated(CS%dd%TKE_itidal_used)) deallocate(CS%dd%TKE_itidal_used)
   if (allocated(CS%dd%N2_int)) deallocate(CS%dd%N2_int)
   if (allocated(CS%dd%vert_dep_3d)) deallocate(CS%dd%vert_dep_3d)
