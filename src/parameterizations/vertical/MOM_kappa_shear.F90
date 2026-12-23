@@ -1639,6 +1639,25 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
   real :: tke_src       ! The net source of TKE due to mixing against the shear and stratification
                         ! [Z2 T-3 ~> m2 s-3] or [H Z T-3 ~> m2 s-3 or kg m-1 s-3].
                         ! (For convenience, a term involving the non-dissipation of q0 is also included here.)
+  ! In the vertical loops of the solvers, the values that a level needs are read into the scalars below (and
+  ! into N2_k, S2_k, dzh_k and the like) before anything is stored.  This lets compilers group the reads, which
+  ! is much faster on GPUs.
+  real :: I_L2_k        ! I_L2_bdry at interface K [H-1 Z-1 ~> m-2 or m kg-1]
+  real :: K_src_k       ! k_src at interface K [T-1 ~> s-1]
+  real :: K_Q_k         ! K_Q at interface K [H T Z-1 ~> s or kg s m-3]
+  real :: dz_k          ! dz_Int at interface K [Z ~> m]
+  real :: dQmdK_k, dQmdK_kp1 ! dQmdK at interfaces K and K+1 [Z T H-1 ~> s or m3 s kg-1]
+  real :: cQ_k, cQ_kp1  ! cQ at interfaces K and K+1 [nondim]
+  real :: cK_k          ! cK at interface K [nondim]
+  real :: dQ_old        ! dQ at interface K before it is updated [Z2 T-2 ~> m2 s-2]
+  real :: dK_old        ! dK at interface K before it is updated [H Z T-1 ~> m2 s-1 or Pa s]
+  real :: tke_old       ! tke_pred at interface K before it is updated [Z2 T-2 ~> m2 s-2]
+  real :: kap_old       ! kappa_pred at interface K before it is updated [H Z T-1 ~> m2 s-1 or Pa s]
+  real :: u_old, v_old  ! The velocities of layer k before they are updated [L T-1 ~> m s-1]
+  real :: T_old         ! The temperature of layer k before it is updated [C ~> degC]
+  real :: S_old         ! The salinity of layer k before it is updated [S ~> ppt]
+  real :: dbdT_k        ! dbuoy_dT at interface K+1 [Z T-2 C-1 ~> m s-2 degC-1]
+  real :: dbdS_k        ! dbuoy_dS at interface K+1 [Z T-2 S-1 ~> m s-2 ppt-1]
   real :: bQ            ! The inverse of the pivot in the tridiagonal equations [T H-1 ~> s m-1 or m2 s kg-1]
   real :: bK            ! The inverse of the pivot in the tridiagonal equations [Z-1 ~> m-1].
   real :: bQd1          ! A term in the denominator of bQ [H T-1 ~> m s-1 or kg m-2 s-1]
@@ -1793,7 +1812,9 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
                DO_LOCALITY(local(u_n, v_n, T_n, S_n, u_k, v_k, T_k, S_k, u_kb, v_kb, T_kb, S_kb)) &
                DO_LOCALITY(local(eden1, eden2, I_eden, ome, tke_src, bQd1, bQ, I_Q, kap_src)) &
                DO_LOCALITY(local(decay_term_k, bK, bKd1, v1, v2, decay_term_Q, Newton_test, kappa_mean)) &
-               DO_LOCALITY(local(Newton_err, cQcomp, cKcomp, aQ_k, aQ_km1, dQdz_k, dQdz_km1))
+               DO_LOCALITY(local(Newton_err, cQcomp, cKcomp, aQ_k, aQ_km1, dQdz_k, dQdz_km1)) &
+               DO_LOCALITY(local(I_L2_k, K_src_k, dQmdK_k, cQ_k, cK_k, dz_k, K_Q_k, dQmdK_kp1, cQ_kp1)) &
+               DO_LOCALITY(local(dQ_old, dK_old, tke_old, kap_old, u_old, v_old, T_old, S_old, dbdT_k, dbdS_k))
     nzc = nzc_2d(II,jj)
     f2_c = f2(II,jj)
     dt_rem = dt
@@ -2002,17 +2023,19 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
                 h_k = h_Int(II,jj,K)
                 dzh_k = dz_h_Int(II,jj,K)
                 N2_k = N2(II,jj,K) ; S2_k = S2(II,jj,K)
+                I_L2_k = I_L2_bdry(II,jj,K) ; K_src_k = K_src(II,jj,K) ; dQmdK_k = dQmdK(II,jj,K) ; cQ_k = cQ(II,jj,K)
+                cK_k = cK(II,jj,K) ; dz_k = dz_Int(II,jj,K) ; td_k = TKE_decay(II,jj,k)
                 I_Q = 1.0 / tke_k
                 Nf_k = N2_k*Ilambda2 + f2_c
-                I_Ld2_k = Nf_k * dzh_k*I_Q + I_L2_bdry(II,jj,K)
+                I_Ld2_k = Nf_k * dzh_k*I_Q + I_L2_k
                 I_Ld2(II,jj,K) = I_Ld2_k
 
-                kap_src = h_k * (K_src(II,jj,K) - I_Ld2_k*kap_k) + &
+                kap_src = h_k * (K_src_k - I_Ld2_k*kap_k) + &
                           Idz_km1*(kap_km1-kap_k) - Idz_k*(kap_k-kap_kp1)
 
                 ! Ensure that the pivot is always positive, and that 0 <= cK <= 1.
                 ! Otherwise do not use Newton's method.
-                decay_term_k = -Idz_km1*dQmdK(II,jj,K)*dkdq_km1 + h_k*I_Ld2_k
+                decay_term_k = -Idz_km1*dQmdK_k*dkdq_km1 + h_k*I_Ld2_k
                 if (decay_term_k < 0.0) then
                   abort_Newton = .true. ; exit
                 endif
@@ -2022,9 +2045,9 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
                 cK(II,jj,K+1) = cK_kp1
                 cKcomp = bK * (Idz_km1*cKcomp + decay_term_k)
                 if (dKdQ_bug) then
-                  dkdq_k = bK * (Idz_km1*dkdq_km1*cQ(II,jj,K) + m_to_Z*Nf_k * I_Q**2 * kap_k)
+                  dkdq_k = bK * (Idz_km1*dkdq_km1*cQ_k + m_to_Z*Nf_k * I_Q**2 * kap_k)
                 else
-                  dkdq_k = bK * (Idz_km1*dkdq_km1*cQ(II,jj,K) + dz_Int(II,jj,K)*Nf_k * I_Q**2 * kap_k)
+                  dkdq_k = bK * (Idz_km1*dkdq_km1*cQ_k + dz_k*Nf_k * I_Q**2 * kap_k)
                 endif
                 dKdQ(II,jj,K) = dkdq_k
                 dK_k = bK * (kap_src + Idz_km1*dK_kp1 + Idz_km1*dkdq_km1*dQ_kp1)
@@ -2041,16 +2064,15 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
                 aQ_km1 = aQ_k ; dQdz_km1 = dQdz_k
                 aQ_k = (0.5*(kap_k+kap_kp1)+kappa0) * Idz_k
                 dQdz_k = 0.5*(tke_k - tke_kp1)*Idz_k
-                td_k = TKE_decay(II,jj,k)
                 tke_src = h_k * ((dzh_k * ((kap_k + kappa0)*S2_k - kap_k*N2_k)) - (tke_k - q0)*td_k) - &
                           (aQ_k * (tke_k - tke_kp1) - aQ_km1 * (tke_km1 - tke_k))
                 v1 = aQ_km1 + dQdz_km1*dkdq_km1
-                v2 = (v1*dQmdK(II,jj,K) + dQdz_km1*cK(II,jj,K)) + &
-                     ((dQdz_km1 - dQdz_k) + dz_Int(II,jj,K)*(S2_k - N2_k))
+                v2 = (v1*dQmdK_k + dQdz_km1*cK_k) + &
+                     ((dQdz_km1 - dQdz_k) + dz_k*(S2_k - N2_k))
 
                 ! Ensure that the pivot is always positive, and that 0 <= cQ <= 1.
                 ! Otherwise do not use Newton's method.
-                decay_term_Q = h_k*td_k - dQdz_km1*dkdq_km1*cQ(II,jj,K) - v2*dkdq_k
+                decay_term_Q = h_k*td_k - dQdz_km1*dkdq_km1*cQ_k - v2*dkdq_k
                 if (decay_term_Q < 0.0) then
                   abort_Newton = .true. ; exit
                 endif
@@ -2144,11 +2166,13 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
               dQ_kp1 = dQ(II,jj,ke_kappa+1) ; dK_kp1 = dK(II,jj,ke_kappa+1)
               do K=ke_kappa,2,-1
                 tke_k = tke_pred(II,jj,K) ; kap_k = kappa_pred(II,jj,K)
+                dQ_old = dQ(II,jj,K) ; cQ_kp1 = cQ(II,jj,K+1) ; dQmdK_kp1 = dQmdK(II,jj,K+1)
+                dK_old = dK(II,jj,K) ; cK_kp1 = cK(II,jj,K+1) ; dkdq_k = dKdQ(II,jj,K)
                 ! Ensure that TKE+dQ will not drop below 0.5*TKE.
-                dQ_k = max(dQ(II,jj,K) + (cQ(II,jj,K+1)*dQ_kp1 + dQmdK(II,jj,K+1) * dK_kp1), -0.5*tke_k)
+                dQ_k = max(dQ_old + (cQ_kp1*dQ_kp1 + dQmdK_kp1 * dK_kp1), -0.5*tke_k)
                 dQ(II,jj,K) = dQ_k
                 tke_pred(II,jj,K) = max(tke_k + dQ_k, TKE_min)
-                dK_k = dK(II,jj,K) + (cK(II,jj,K+1)*dK_kp1 + dKdQ(II,jj,K) * dQ_k)
+                dK_k = dK_old + (cK_kp1*dK_kp1 + dkdq_k * dQ_k)
                 ! Truncate away negligibly small values of kappa.
                 if (dK_k <= kappa_trunc - kap_k) then
                   dK_k = -kap_k
@@ -2192,14 +2216,17 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
               endif
               do K=2,ke_tke-1
                 tke_k = tke_pred(II,jj,K)
-                if (KQ_stale) K_Q(II,jj,K) = kap_k / max(tke_k, TKE_min)
                 kap_kp1 = kappa_pred(II,jj,K+1)
-                aQ_km1 = aQ_k
-                aQ_k = (0.5*(kap_k+kap_kp1) + kappa0) * Idz(II,jj,k)
-                dQ(II,jj,K) = -tke_k
+                Idz_k = Idz(II,jj,k) ; S2_k = S2(II,jj,K) ; N2_k = N2(II,jj,K) ; K_Q_k = K_Q(II,jj,K)
                 h_k = h_Int(II,jj,K) ; dzh_k = dz_h_Int(II,jj,K) ; td_k = TKE_decay(II,jj,K)
-                tke_src = dzh_k*(kap_k + kappa0)*S2(II,jj,K) + q0*td_k
-                bQd1 = h_k*(td_k + dzh_k*N2(II,jj,K)*K_Q(II,jj,K)) + cQcomp*aQ_km1
+                if (KQ_stale) then
+                  K_Q_k = kap_k / max(tke_k, TKE_min) ; K_Q(II,jj,K) = K_Q_k
+                endif
+                aQ_km1 = aQ_k
+                aQ_k = (0.5*(kap_k+kap_kp1) + kappa0) * Idz_k
+                dQ(II,jj,K) = -tke_k
+                tke_src = dzh_k*(kap_k + kappa0)*S2_k + q0*td_k
+                bQd1 = h_k*(td_k + dzh_k*N2_k*K_Q_k) + cQcomp*aQ_km1
                 bQ = 1.0 / (bQd1 + aQ_k)
                 tke_km1 = bQ * (h_k*tke_src + aQ_km1*tke_km1)
                 tke_pred(II,jj,K) = tke_km1
@@ -2276,12 +2303,15 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
               need_ILd2 = (itt_rino == 1) .and. (stage == 1) .and. (itt < max_KS_it)
               tke_kp1 = tke_pred(II,jj,ke_tke)
               do K=ke_tke-1,1,-1
-                tke_k = max(tke_pred(II,jj,K) + cQ(II,jj,K+1)*tke_kp1, TKE_min)
+                tke_old = tke_pred(II,jj,K) ; cQ_kp1 = cQ(II,jj,K+1) ; dQ_old = dQ(II,jj,K)
+                if (need_ILd2) then
+                  dzh_k = dz_h_Int(II,jj,K) ; N2_k = N2(II,jj,K) ; I_L2_k = I_L2_bdry(II,jj,K)
+                endif
+                tke_k = max(tke_old + cQ_kp1*tke_kp1, TKE_min)
                 tke_pred(II,jj,K) = tke_k
-                dQ(II,jj,K) = tke_k + dQ(II,jj,K)
+                dQ(II,jj,K) = tke_k + dQ_old
                 if (need_ILd2 .and. (K > 1)) &
-                  I_Ld2(II,jj,K) = dz_h_Int(II,jj,K)*(N2(II,jj,K)*Ilambda2 + f2_c) / &
-                                   tke_k + I_L2_bdry(II,jj,K)
+                  I_Ld2(II,jj,K) = dzh_k*(N2_k*Ilambda2 + f2_c) / tke_k + I_L2_k
                 tke_kp1 = tke_k
               enddo
             endif
@@ -2299,19 +2329,20 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
               Idz_km1 = Idz(II,jj,1)
               kap_km1 = kappa_pred(II,jj,1)
               do K=2,nzc
-                dK(II,jj,K) = -kappa_pred(II,jj,K)
+                kap_old = kappa_pred(II,jj,K) ; h_k = h_Int(II,jj,K) ; Idz_k = Idz(II,jj,k) ; K_src_k = K_src(II,jj,K)
                 if (need_ILd2) then
-                  I_Ld2_k = dz_h_Int(II,jj,K)*(N2(II,jj,K)*Ilambda2 + f2_c) / &
-                            tke_pred(II,jj,K) + I_L2_bdry(II,jj,K)
+                  dzh_k = dz_h_Int(II,jj,K) ; N2_k = N2(II,jj,K) ; I_L2_k = I_L2_bdry(II,jj,K)
+                  tke_k = tke_pred(II,jj,K)
+                  I_Ld2_k = dzh_k*(N2_k*Ilambda2 + f2_c) / tke_k + I_L2_k
                   I_Ld2(II,jj,K) = I_Ld2_k
                 else
                   I_Ld2_k = I_Ld2(II,jj,K)
                 endif
-                h_k = h_Int(II,jj,K) ; Idz_k = Idz(II,jj,k)
+                dK(II,jj,K) = -kap_old
                 bKd1 = h_k*I_Ld2_k + cKcomp*Idz_km1
                 bK = 1.0 / (bKd1 + Idz_k)
 
-                kap_k = bK * (Idz_km1*kap_km1 + h_k * K_src(II,jj,K))
+                kap_k = bK * (Idz_km1*kap_km1 + h_k * K_src_k)
                 cK(II,jj,K+1) = Idz_k * bK ; cKcomp = bKd1 * bK
 
                 if (kap_k < cKcomp*kappa_trunc) then
@@ -2341,7 +2372,9 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
                 kappa_pred(II,jj,K) = 0.0 ; K_Q(II,jj,K) = 0.0
               enddo
               do K=ke_kappa-1,2,-1
-                kap_k = kappa_pred(II,jj,K) + cK(II,jj,K+1)*kap_kp1
+                kap_old = kappa_pred(II,jj,K) ; cK_kp1 = cK(II,jj,K+1) ; dK_old = dK(II,jj,K)
+                tke_k = tke_pred(II,jj,K)
+                kap_k = kap_old + cK_kp1*kap_kp1
                 ! Neglect values that are smaller than kappa_trunc.
                 if (kap_k <= kappa_trunc) then
                   kap_k = 0.0
@@ -2356,9 +2389,9 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
                   kappa_pred(II,jj,K) = kap_k
                 endif
 
-                dK(II,jj,K) = dK(II,jj,K) + kap_k
+                dK(II,jj,K) = dK_old + kap_k
                 if (kap_k > 0.0) then
-                  K_Q(II,jj,K) = kap_k / tke_pred(II,jj,K)
+                  K_Q(II,jj,K) = kap_k / tke_k
                 else
                   K_Q(II,jj,K) = 0.0
                 endif
@@ -2509,13 +2542,14 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
                   a_a = a_b
                   a_b = dt_half*(kappa(II,jj,K+1)*I_dz_int(II,jj,K+1))
                   h_k = hlay(II,jj,k)
+                  u_old = u(II,jj,k) ; v_old = v(II,jj,k) ; T_old = T(II,jj,k) ; S_old = Sal(II,jj,k)
                   bd1 = h_k + d1*a_a
                   b1 = 1.0 / (bd1 + a_b)
                   c1(II,jj,K+1) = a_b * b1 ; d1 = bd1 * b1
-                  u_n = b1 * (h_k*u(II,jj,k) + a_a*u_n) ; u_test(II,jj,k) = u_n
-                  v_n = b1 * (h_k*v(II,jj,k) + a_a*v_n) ; v_test(II,jj,k) = v_n
-                  T_n = b1 * (h_k*T(II,jj,k) + a_a*T_n) ; T_test(II,jj,k) = T_n
-                  S_n = b1 * (h_k*Sal(II,jj,k) + a_a*S_n) ; S_test(II,jj,k) = S_n
+                  u_n = b1 * (h_k*u_old + a_a*u_n) ; u_test(II,jj,k) = u_n
+                  v_n = b1 * (h_k*v_old + a_a*v_n) ; v_test(II,jj,k) = v_n
+                  T_n = b1 * (h_k*T_old + a_a*T_n) ; T_test(II,jj,k) = T_n
+                  S_n = b1 * (h_k*S_old + a_a*S_n) ; S_test(II,jj,k) = S_n
                 enddo
 
                 a_a = a_b
@@ -2539,16 +2573,18 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
                 do k=k_hi,kt,-1
                   if (k >= kb) cycle
                   cK_kp1 = c1(II,jj,k+1)
-                  u_k = u_test(II,jj,k) + cK_kp1*u_n
-                  v_k = v_test(II,jj,k) + cK_kp1*v_n
+                  Idz_k = I_dz_int(II,jj,K+1) ; u_old = u_test(II,jj,k) ; v_old = v_test(II,jj,k)
+                  T_old = T_test(II,jj,k) ; S_old = S_test(II,jj,k) ; dbdT_k = dbuoy_dT(II,jj,K+1)
+                  dbdS_k = dbuoy_dS(II,jj,K+1)
+                  u_k = u_old + cK_kp1*u_n
+                  v_k = v_old + cK_kp1*v_n
                   if (abs(u_k) < vel_uf) u_k = 0.0
                   if (abs(v_k) < vel_uf) v_k = 0.0
-                  T_k = T_test(II,jj,k) + cK_kp1*T_n
-                  S_k = S_test(II,jj,k) + cK_kp1*S_n
-                  Idz_k = I_dz_int(II,jj,K+1)
+                  T_k = T_old + cK_kp1*T_n
+                  S_k = S_old + cK_kp1*S_n
                   S2(II,jj,K+1) = (((u_n-u_k)**2) + ((v_n-v_k)**2)) * (L_to_Z*Idz_k)**2
                   N2(II,jj,K+1) = max(0.0, Idz_k * &
-                    (dbuoy_dT(II,jj,K+1) * (T_k-T_n) + dbuoy_dS(II,jj,K+1) * (S_k-S_n)))
+                    (dbdT_k * (T_k-T_n) + dbdS_k * (S_k-S_n)))
                   u_n = u_k ; v_n = v_k ; T_n = T_k ; S_n = S_k
                 enddo
               else
@@ -2707,13 +2743,14 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
               endif
               a_b = dt_now*(kap_k*I_dz_int(II,jj,K+1))
               h_k = hlay(II,jj,k)
+              u_old = u(II,jj,k) ; v_old = v(II,jj,k) ; T_old = T(II,jj,k) ; S_old = Sal(II,jj,k)
               bd1 = h_k + d1*a_a
               b1 = 1.0 / (bd1 + a_b)
               c1(II,jj,K+1) = a_b * b1 ; d1 = bd1 * b1
-              u_n = b1 * (h_k*u(II,jj,k) + a_a*u_n) ; u_test(II,jj,k) = u_n
-              v_n = b1 * (h_k*v(II,jj,k) + a_a*v_n) ; v_test(II,jj,k) = v_n
-              T_n = b1 * (h_k*T(II,jj,k) + a_a*T_n) ; T_test(II,jj,k) = T_n
-              S_n = b1 * (h_k*Sal(II,jj,k) + a_a*S_n) ; S_test(II,jj,k) = S_n
+              u_n = b1 * (h_k*u_old + a_a*u_n) ; u_test(II,jj,k) = u_n
+              v_n = b1 * (h_k*v_old + a_a*v_n) ; v_test(II,jj,k) = v_n
+              T_n = b1 * (h_k*T_old + a_a*T_n) ; T_test(II,jj,k) = T_n
+              S_n = b1 * (h_k*S_old + a_a*S_n) ; S_test(II,jj,k) = S_n
             enddo
 
             a_a = a_b
@@ -2746,16 +2783,18 @@ subroutine kappa_shear_subblock(kappa, tke, dt, nzc_2d, f2, do_col, dbuoy_dT, db
             do k=k_hi,kt,-1
               if (k >= kb) cycle
               cK_kp1 = c1(II,jj,k+1)
-              u_k = u_test(II,jj,k) + cK_kp1*u_n
-              v_k = v_test(II,jj,k) + cK_kp1*v_n
+              Idz_k = I_dz_int(II,jj,K+1) ; u_old = u_test(II,jj,k) ; v_old = v_test(II,jj,k)
+              T_old = T_test(II,jj,k) ; S_old = S_test(II,jj,k) ; dbdT_k = dbuoy_dT(II,jj,K+1)
+              dbdS_k = dbuoy_dS(II,jj,K+1)
+              u_k = u_old + cK_kp1*u_n
+              v_k = v_old + cK_kp1*v_n
               if (abs(u_k) < vel_uf) u_k = 0.0
               if (abs(v_k) < vel_uf) v_k = 0.0
-              T_k = T_test(II,jj,k) + cK_kp1*T_n
-              S_k = S_test(II,jj,k) + cK_kp1*S_n
-              Idz_k = I_dz_int(II,jj,K+1)
+              T_k = T_old + cK_kp1*T_n
+              S_k = S_old + cK_kp1*S_n
               S2(II,jj,K+1) = (((u_n-u_k)**2) + ((v_n-v_k)**2)) * (L_to_Z*Idz_k)**2
               N2(II,jj,K+1) = max(0.0, Idz_k * &
-                (dbuoy_dT(II,jj,K+1) * (T_k-T_n) + dbuoy_dS(II,jj,K+1) * (S_k-S_n)))
+                (dbdT_k * (T_k-T_n) + dbdS_k * (S_k-S_n)))
               if (stage == 3) then
                 u(II,jj,k) = u_k ; v(II,jj,k) = v_k
                 T(II,jj,k) = T_k ; Sal(II,jj,k) = S_k
