@@ -374,6 +374,7 @@ subroutine calculate_bkgnd_mixing(h, tv, N2_lay, Kd_lay, Kd_int, Kv_bkgnd, &
 
   ! Set up the background diffusivity.
   if (CS%Bryan_Lewis_diffusivity) then
+    !$omp target update from(dz, Kd_lay)
 
     do jj=1,jje ; do ii=1,iie
       j = jsb+jj-1 ; i = isb+ii-1

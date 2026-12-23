@@ -541,8 +541,7 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
     jje = jeb-jsb+1 ; iie = ieb-isb+1
 
     call thickness_to_dz(h, tv, dz, G, GV, US, is=isb, ie=ieb, js=jsb, je=jeb, do_offload=.true.)
-    !$omp target update from(dz) &
-    !$omp   if (CS%ML_radiation .or. CS%use_tidal_mixing .or. associated(dd%Kd_Work))
+    !$omp target update from(dz) if (CS%ML_radiation .or. associated(dd%Kd_Work))
 
     ! Set up variables related to the stratification.
     call find_N2(h, tv, T_f, S_f, fluxes, isb, ieb, jsb, jeb, nii, njj, dz, G, GV, US, CS, &
@@ -698,13 +697,10 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
     endif
 
     ! Add the Nikurashin and / or tidal bottom-driven mixing
-    if (CS%use_tidal_mixing) then
-      !$omp target update from(Kd_lay_2d, Kd_int_2d)
+    if (CS%use_tidal_mixing) &
       call calculate_tidal_mixing(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, rho_bot, N2_lay, N2_int, &
                                   TKE_to_Kd, maxTKE, G, GV, US, CS%tidal_mixing, &
                                   CS%Kd_max, visc%Kv_slow, Kd_lay_2d, Kd_int_2d, VBF)
-      !$omp target update to(Kd_lay_2d, Kd_int_2d)
-    endif
 
     ! Add diffusivity from internal tides ray tracing
     if (CS%use_int_tides) then
@@ -1078,9 +1074,6 @@ subroutine find_TKE_to_Kd(h, tv, dRho_int, N2_lay, isb, ieb, jsb, jeb, nii, njj,
   integer, dimension(2,2) :: EOSdom ! The computational domain for the equation of state
   integer :: i, j, k, nz, i_rem, kmb, kb_min, ii, jj, iie, jje
 
-  !$omp target enter data map(alloc: htot, mFkb, p_ref, Rcv_kmb, p_0, do_i, ds_dsp1, dsp1_ds, &
-  !$omp   rho_0, maxEnt)
-
   nz = GV%ke
   iie = ieb-isb+1 ; jje = jeb-jsb+1
   I_dt      = 1.0 / dt
@@ -1111,6 +1104,9 @@ subroutine find_TKE_to_Kd(h, tv, dRho_int, N2_lay, isb, ieb, jsb, jeb, nii, njj,
     enddo
     return
   endif
+
+  !$omp target enter data map(alloc: htot, mFkb, p_ref, Rcv_kmb, p_0, do_i, ds_dsp1, dsp1_ds, &
+  !$omp   rho_0, maxEnt)
 
   ! Determine kb - the index of the shallowest active interior layer.
   if (CS%bulkmixedlayer) then
@@ -1435,14 +1431,8 @@ subroutine find_N2(h, tv, T_f, S_f, fluxes, isb, ieb, jsb, jeb, nii, njj, dz, G,
     do_i(ii,jj) = (G%mask2dT(i,j) > 0.0)
   enddo
 
-  if (CS%use_tidal_mixing) then
-    !$omp target update from(h_amp)
-    do j=jsb,jeb
-      ! TODO: tile/port get tidal_mixing_h_amp to recognise tile bounds.
-      call tidal_mixing_h_amp(h_amp(:,j-jsb+1), G, j, CS%tidal_mixing)
-    enddo
-    !$omp target update to(h_amp)
-  endif
+  if (CS%use_tidal_mixing) &
+    call tidal_mixing_h_amp(h_amp, isb, ieb, jsb, jeb, njj, G, CS%tidal_mixing)
 
   !$omp target
   do k=nz,2,-1
