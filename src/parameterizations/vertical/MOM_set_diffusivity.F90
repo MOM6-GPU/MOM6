@@ -412,8 +412,14 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
   do concurrent (K=1:nz+1, j=jsd:jed, i=isd:ied)
     Kd_int(i,j,K) = CS%Kd
   enddo
-  if (present(Kd_extra_T)) Kd_extra_T(:,:,:) = 0.0
-  if (present(Kd_extra_S)) Kd_extra_S(:,:,:) = 0.0
+  if (CS%double_diffusion .or. CS%use_CVMix_ddiff) then
+    !$omp target enter data map(alloc: Kd_extra_T, Kd_extra_S)
+    do concurrent (K=1:nz+1, j=jsd:jed, i=isd:ied)
+      Kd_extra_T(i,j,K) = 0.0 ; Kd_extra_S(i,j,K) = 0.0
+    enddo
+    ! TODO: remove this download once the CVMix double-diffusion path is ported.
+    !$omp target update from(Kd_extra_T, Kd_extra_S) if (CS%use_CVMix_ddiff)
+  endif
   if (associated(visc%Kv_slow)) then
     do concurrent( k=1:nz, j=jsd:jed, i=isd:ied)
       visc%Kv_slow(i,j,k) = CS%Kv
@@ -515,6 +521,7 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
   !$omp target enter data &
   !$omp   map(alloc: dRho_int, N2_lay, N2_int, N2_bot, rho_bot, h_bot, k_bot, Kd_lay_bkgnd, &
   !$omp     Kd_int_bkgnd, Kv_bkgnd, Kd_lay_2d, Kd_int_2d, kb, maxTKE, TKE_to_Kd, dz)
+  !$omp target enter data map(alloc: KT_extra, KS_extra) if (CS%double_diffusion)
 
   ! Smooth the properties through massless layers.
   if (use_EOS) then
@@ -586,27 +593,30 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
 
     ! Double-diffusion (old method)
     if (CS%double_diffusion) then
-      !$omp target update from(Kd_lay_2d)
       call double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV, US, CS, KT_extra, KS_extra)
       ! One of Kd_extra_T and Kd_extra_S is always 0. Kd_extra_S is positive for salt fingering.
       ! Kd_extra_T is positive for double diffusive convection.
-      do K=2,nz ; do jj=1,jje ; do ii=1,iie
-        j = jsb+jj-1 ; i = isb+ii-1
-        if (KS_extra(ii,jj,K) > KT_extra(ii,jj,K)) then ! salt fingering
-          Kd_lay_2d(ii,jj,k-1) = Kd_lay_2d(ii,jj,k-1) + 0.5 * KT_extra(ii,jj,K)
-          Kd_lay_2d(ii,jj,k)   = Kd_lay_2d(ii,jj,k)   + 0.5 * KT_extra(ii,jj,K)
-          Kd_extra_S(i,j,K) = KS_extra(ii,jj,K) - KT_extra(ii,jj,K)
-          Kd_extra_T(i,j,K) = 0.0
-        elseif (KT_extra(ii,jj,K) > 0.0) then ! double-diffusive convection
-          Kd_lay_2d(ii,jj,k-1) = Kd_lay_2d(ii,jj,k-1) + 0.5 * KS_extra(ii,jj,K)
-          Kd_lay_2d(ii,jj,k)   = Kd_lay_2d(ii,jj,k)   + 0.5 * KS_extra(ii,jj,K)
-          Kd_extra_T(i,j,K) = KT_extra(ii,jj,K) - KS_extra(ii,jj,K)
-          Kd_extra_S(i,j,K) = 0.0
-        else ! There is no double diffusion at this interface.
-          Kd_extra_T(i,j,K) = 0.0
-          Kd_extra_S(i,j,K) = 0.0
-        endif
-      enddo ; enddo ; enddo
+      do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+        do K=2,nz ; do concurrent (ii=1:iie) DO_LOCALITY(local(i,j))
+          j = jsb+jj-1 ; i = isb+ii-1
+          if (KS_extra(ii,jj,K) > KT_extra(ii,jj,K)) then ! salt fingering
+            Kd_lay_2d(ii,jj,k-1) = Kd_lay_2d(ii,jj,k-1) + 0.5 * KT_extra(ii,jj,K)
+            Kd_lay_2d(ii,jj,k)   = Kd_lay_2d(ii,jj,k)   + 0.5 * KT_extra(ii,jj,K)
+            Kd_extra_S(i,j,K) = KS_extra(ii,jj,K) - KT_extra(ii,jj,K)
+            Kd_extra_T(i,j,K) = 0.0
+          elseif (KT_extra(ii,jj,K) > 0.0) then ! double-diffusive convection
+            Kd_lay_2d(ii,jj,k-1) = Kd_lay_2d(ii,jj,k-1) + 0.5 * KS_extra(ii,jj,K)
+            Kd_lay_2d(ii,jj,k)   = Kd_lay_2d(ii,jj,k)   + 0.5 * KS_extra(ii,jj,K)
+            Kd_extra_T(i,j,K) = KT_extra(ii,jj,K) - KS_extra(ii,jj,K)
+            Kd_extra_S(i,j,K) = 0.0
+          else ! There is no double diffusion at this interface.
+            Kd_extra_T(i,j,K) = 0.0
+            Kd_extra_S(i,j,K) = 0.0
+          endif
+        enddo ; enddo
+      enddo
+      !$omp target update from(KT_extra, KS_extra) if (associated(dd%KT_extra) .or. associated(dd%KS_extra) .or. &
+      !$omp   associated(VBF%Kd_ddiff_T) .or. associated(VBF%Kd_ddiff_S))
       if (associated(dd%KT_extra)) then ; do K=1,nz+1 ; do jj=1,jje ; do ii=1,iie
         j = jsb+jj-1 ; i = isb+ii-1
         dd%KT_extra(i,j,K) = KT_extra(ii,jj,K)
@@ -625,7 +635,6 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
         j = jsb+jj-1 ; i = isb+ii-1
         VBF%Kd_ddiff_S(i,j,K) = KS_extra(ii,jj,K)
       enddo ; enddo ; enddo ; endif
-      !$omp target update to(Kd_lay_2d)
     endif
 
     ! Apply double diffusion via CVMix
@@ -876,7 +885,10 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
   !$omp     k_bot, Kd_lay_bkgnd, Kd_int_bkgnd, Kv_bkgnd, Kd_lay_2d, &
   !$omp     Kd_int_2d, kb, maxTKE, TKE_to_Kd, dz) &
   !$omp   map(from: Kd_int)
+  !$omp target exit data map(release: KT_extra, KS_extra) if (CS%double_diffusion)
   !$omp target exit data map(delete: T_f, S_f)
+  !$omp target exit data map(from: Kd_extra_T, Kd_extra_S) if (CS%double_diffusion)
+  !$omp target exit data map(delete: Kd_extra_T, Kd_extra_S) if (CS%use_CVMix_ddiff)
   !$omp target exit data map(release: fluxes%BBL_tidal_dis) if (associated(fluxes%BBL_tidal_dis))
   !$omp target exit data map(release: fluxes%ustar_tidal) if (associated(fluxes%ustar_tidal))
   !$omp target exit data map(release: fluxes%p_surf) if (associated(fluxes%p_surf))
@@ -1546,6 +1558,8 @@ end subroutine find_N2
 !! used in MOM4.1, and taken from the appendix of Danabasoglu et al. (2006), which updates
 !! what was in Large et al. (1994).  All the coefficients here should probably
 !! be made run-time variables rather than hard-coded constants.
+!! In GPU builds Kd_T_dd and Kd_S_dd are set only on the device and their host copies are not
+!! written, so the caller must have them mapped on the device.
 !!
 !! \todo Find reference for NCAR tech note above.
 subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV, US, CS, Kd_T_dd, Kd_S_dd)
@@ -1576,7 +1590,7 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
                             intent(out) :: Kd_S_dd !< Interface double diffusion diapycnal
                                                !! diffusivity for saln [H Z T-1 ~> m2 s-1 or kg m-1 s-1]
 
-  real, dimension(nii,njj) :: &
+  real, dimension(nii,njj,SZK_(GV)+1) :: &
     dRho_dT,  &    ! partial derivatives of density with respect to temperature [R C-1 ~> kg m-3 degC-1]
     dRho_dS,  &    ! partial derivatives of density with respect to salinity [R S-1 ~> kg m-3 ppt-1]
     pres,     &    ! pressure at each interface [R L2 T-2 ~> Pa]
@@ -1591,38 +1605,48 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
   real :: Kd_dd   ! The dominant double diffusive diffusivity [H Z T-1 ~> m2 s-1 or kg m-1 s-1]
   real :: prandtl ! flux ratio for diffusive convection regime [nondim]
 
-  integer, dimension(2,2) :: EOSdom ! The computational domain for the equation of state
+  integer, dimension(3,2) :: EOSdom ! The computational domain for the equation of state
   integer :: i, j, k, ii, jj, iie, jje, nz
   nz = GV%ke
   iie = ieb-isb+1 ; jje = jeb-jsb+1
 
   if (associated(tv%eqn_of_state)) then
-    do jj=1,jje ; do ii=1,iie
-      pres(ii,jj) = 0.0 ; Kd_T_dd(ii,jj,1) = 0.0 ; Kd_S_dd(ii,jj,1) = 0.0
+    !$omp target enter data map(alloc: dRho_dT, dRho_dS, pres, Temp_int, Salin_int)
+    do concurrent (jj=1:jje, ii=1:iie)
+      pres(ii,jj,1) = 0.0 ; Kd_T_dd(ii,jj,1) = 0.0 ; Kd_S_dd(ii,jj,1) = 0.0
       Kd_T_dd(ii,jj,nz+1) = 0.0 ; Kd_S_dd(ii,jj,nz+1) = 0.0
-    enddo ; enddo
+    enddo
     if (associated(tv%p_surf)) then
-      do jj=1,jje ; do ii=1,iie
+      do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i,j))
         j = jsb+jj-1 ; i = isb+ii-1
-        pres(ii,jj) = tv%p_surf(i,j)
-      enddo ; enddo
+        pres(ii,jj,1) = tv%p_surf(i,j)
+      enddo
     endif
     EOSdom(1,1) = 1 ; EOSdom(1,2) = iie
     EOSdom(2,1) = 1 ; EOSdom(2,2) = jje
-    do K=2,nz
-      do jj=1,jje ; do ii=1,iie
+    EOSdom(3,1) = 2 ; EOSdom(3,2) = nz
+    do concurrent (jj=1:jje) DO_LOCALITY(local(K))
+      do K=2,nz ; do concurrent (ii=1:iie) DO_LOCALITY(local(i,j))
         j = jsb+jj-1 ; i = isb+ii-1
-        pres(ii,jj) = pres(ii,jj) + (GV%g_Earth*GV%H_to_RZ)*h(i,j,k-1)
-        Temp_Int(ii,jj) = 0.5 * (T_f(i,j,k-1) + T_f(i,j,k))
-        Salin_Int(ii,jj) = 0.5 * (S_f(i,j,k-1) + S_f(i,j,k))
+        pres(ii,jj,K) = pres(ii,jj,K-1) + (GV%g_Earth*GV%H_to_RZ)*h(i,j,k-1)
       enddo ; enddo
-      call calculate_density_derivs(Temp_int, Salin_int, pres, dRho_dT, dRho_dS, &
-                                    tv%eqn_of_state, EOSdom)
+    enddo
+    do concurrent (K=2:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i,j))
+      j = jsb+jj-1 ; i = isb+ii-1
+      Temp_Int(ii,jj,K) = 0.5 * (T_f(i,j,k-1) + T_f(i,j,k))
+      Salin_Int(ii,jj,K) = 0.5 * (S_f(i,j,k-1) + S_f(i,j,k))
+    enddo
+    call calculate_density_derivs(Temp_int, Salin_int, pres, dRho_dT, dRho_dS, &
+                                  tv%eqn_of_state, EOSdom)
 
-      do jj=1,jje ; do ii=1,iie
+    ! If ifx 2025+ vectorizes this loop, it passes the last lane's argument to every exp_repro call.
+    ! NOVECTOR prevents that, but only on a do concurrent with one index, so ii has its own header.
+    do concurrent (K=2:nz, jj=1:jje)
+      !DIR$ NOVECTOR
+      do concurrent (ii=1:iie) DO_LOCALITY(local(i, j, alpha_dT, beta_dS, Rrho, diff_dd, Kd_dd, prandtl))
         j = jsb+jj-1 ; i = isb+ii-1
-        alpha_dT = -1.0*dRho_dT(ii,jj) * (T_f(i,j,k-1) - T_f(i,j,k))
-        beta_dS  = dRho_dS(ii,jj) * (S_f(i,j,k-1) - S_f(i,j,k))
+        alpha_dT = -1.0*dRho_dT(ii,jj,K) * (T_f(i,j,k-1) - T_f(i,j,k))
+        beta_dS  = dRho_dS(ii,jj,K) * (S_f(i,j,k-1) - S_f(i,j,k))
 
         if ((alpha_dT > beta_dS) .and. (beta_dS > 0.0)) then  ! salt finger case
           Rrho = min(alpha_dT / beta_dS, CS%Max_Rrho_salt_fingers)
@@ -1632,7 +1656,7 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
           Kd_S_dd(ii,jj,K) = Kd_dd
         elseif ((alpha_dT < 0.) .and. (beta_dS < 0.) .and. (alpha_dT > beta_dS)) then ! diffusive convection
           Rrho = alpha_dT / beta_dS
-          Kd_dd = CS%Kv_molecular * 0.909 * exp(4.6 * exp(-0.54 * (1/Rrho - 1)))
+          Kd_dd = CS%Kv_molecular * 0.909 * exp_repro(4.6 * exp_repro(-0.54 * (1/Rrho - 1)))
           prandtl = 0.15*Rrho
           if (Rrho > 0.5) prandtl = (1.85-0.85/Rrho)*Rrho
           Kd_T_dd(ii,jj,K) = Kd_dd
@@ -1640,8 +1664,9 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
         else
           Kd_T_dd(ii,jj,K) = 0.0 ; Kd_S_dd(ii,jj,K) = 0.0
         endif
-      enddo ; enddo
+      enddo
     enddo
+    !$omp target exit data map(delete: dRho_dT, dRho_dS, pres, Temp_int, Salin_int)
   endif
 
 end subroutine double_diffusion

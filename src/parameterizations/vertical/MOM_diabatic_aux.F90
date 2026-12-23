@@ -386,7 +386,7 @@ subroutine differential_diffuse_T_S(h, T, S, Kd_T, Kd_S, tv, dt, G, GV)
   h_neglect = GV%H_subroundoff
   dz_neglect = GV%dZ_subroundoff
 
-  !$OMP parallel do default(private) shared(is,ie,js,je,h,h_neglect,dt,Kd_T,Kd_S,G,GV,T,S,nz)
+  !$OMP parallel do default(private) shared(is,ie,js,je,h,h_neglect,dz_neglect,dt,Kd_T,Kd_S,tv,G,GV,T,S,nz)
   do j=js,je
 
     ! Find the vertical distances across layers.
